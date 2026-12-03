@@ -1,11 +1,11 @@
-fastapi==0.141.1
-uvicorn[standard]==0.54.0
-python-multipart==0.0.32
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+python-multipart==0.0.34
 aiofiles==25.1.0
-httpx==0.28.1
+httpx==0.29.0
 anthropic>=1.8.0
-python-dotenv==1.2.3
+python-dotenv==1.2.4
 tzdata
 
 # Exit Lab exchange sessions and early closes
-pandas-market-calendars==5.5.0
+pandas-market-calendars==5.7.0
