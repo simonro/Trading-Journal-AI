@@ -1040,6 +1040,40 @@ def _trade_for_group(conn, trade_group: str, account_id: int | None):
     return rows[0] if rows else None
 
 
+def realized_r(trade: dict, stop: float | None) -> float | None:
+    """Realized R from a stop: net P&L over the risk the stop set (|avg entry - stop| x
+    quantity x point value), the same Risk Trade View shows. None for an open trade or
+    when there is no stop or no risk to divide by."""
+    if not stop:
+        return None
+    try:
+        execs = json.loads(trade.get('executions') or '[]')
+    except (TypeError, ValueError):
+        return None
+    side = (trade.get('side') or '').upper()
+    entry_action, exit_action = ('BOT', 'SOLD') if side == 'LONG' else ('SOLD', 'BOT')
+    entries = [e for e in execs if e.get('action') == entry_action]
+    exits = [e for e in execs if e.get('action') == exit_action]
+    entry_qty = sum(float(e.get('qty') or 0) for e in entries)
+    exit_qty = sum(float(e.get('qty') or 0) for e in exits)
+    if entry_qty <= 0 or exit_qty <= 0 or abs(entry_qty - exit_qty) >= 1e-6:
+        return None
+    avg_entry = sum(float(e.get('qty') or 0) * float(e.get('price') or 0) for e in entries) / entry_qty
+    avg_exit = sum(float(e.get('qty') or 0) * float(e.get('price') or 0) for e in exits) / exit_qty
+    # A future keeps the point value it was booked with (gross P&L over the price move), as
+    # Trade View does; otherwise the table.
+    multiplier = point_value(trade.get('instrument_type'), trade.get('ticker'))
+    move = (avg_entry - avg_exit if side == 'SHORT' else avg_exit - avg_entry) * entry_qty
+    if (trade.get('instrument_type') or '').upper() == 'FUTURE' and trade.get('gross_pnl') and abs(move) > 1e-9:
+        implied = trade['gross_pnl'] / move
+        if implied > 0:
+            multiplier = implied
+    risk = abs(avg_entry - float(stop)) * entry_qty * multiplier
+    if risk < 1e-9 or trade.get('net_pnl') is None:
+        return None
+    return round(trade['net_pnl'] / risk, 2)
+
+
 @app.get("/api/trades/{trade_group:path}/analysis")
 def get_trade_analysis(trade_group: str, account_id: int | None = Query(None),
                        conn: sqlite3.Connection = Depends(get_connection)):
@@ -1083,7 +1117,24 @@ def update_trade_analysis(trade_group: str, data: AnalysisUpdate, account_id: in
 
     updates = data.model_dump(exclude_unset=True)
 
-    existing = conn.execute("SELECT id FROM trade_analysis WHERE trade_group=? AND account_id=?", key).fetchone()
+    existing = conn.execute("SELECT id, stop_loss, r_multiple FROM trade_analysis "
+                            "WHERE trade_group=? AND account_id=?", key).fetchone()
+
+    # A stop typed in Trade View sets realized R. A save that leaves the stop as it was keeps
+    # an R the AI analysis or Edge Trader wrote; clearing the stop clears an R it had set.
+    if 'stop_loss' in updates:
+        full = row_to_dict(conn.execute("SELECT * FROM trades WHERE trade_group=? AND account_id=?",
+                                        key).fetchone())
+        old_stop = existing['stop_loss'] if existing else None
+        old_r = existing['r_multiple'] if existing else None
+        new_stop = updates['stop_loss']
+        if new_stop != old_stop or old_r is None:
+            new_r = realized_r(full, new_stop)
+            if new_r is not None:
+                updates['r_multiple'] = new_r
+            elif new_stop is None and old_r is not None and old_r == realized_r(full, old_stop):
+                updates['r_multiple'] = None
+
     if not existing:
         conn.execute(
             "INSERT INTO trade_analysis (trade_group, account_id, ticker, date) VALUES (?,?,?,?)",
