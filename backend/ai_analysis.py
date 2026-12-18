@@ -362,9 +362,12 @@ def save_analysis_to_db(conn, diary_entry_id: int, analysis: dict):
     Uses INSERT OR REPLACE so re-uploading a diary updates existing analysis.
     Rows belong to the diary entry's account: trade_group names repeat across accounts.
     """
-    account_id = conn.execute(
+    row = conn.execute(
         "SELECT account_id FROM diary_entries WHERE id = ?", (diary_entry_id,)
-    ).fetchone()[0]
+    ).fetchone()
+    if not row:
+        return
+    account_id = row[0]
     for ta in analysis.get('trade_analyses', []):
         trade_group = ta.get('trade_group')
         if not trade_group:
