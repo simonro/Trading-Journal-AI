@@ -285,32 +285,34 @@ class ItemUpdate(BaseModel):
 @router.put("")
 def update_item(data: ItemUpdate, conn: sqlite3.Connection = Depends(get_connection)):
     """Edit the description and/or rename. Renaming onto an existing name is refused; use merge."""
+    from trade_store import IMPORT_LOCK
     tag_type = _check_kind(data.kind, data.tag_type)
     name = _clean(data.name)
     new_name = _clean(data.new_name) if data.new_name is not None else name
     if not new_name:
         raise HTTPException(400, "Name is required")
-    if new_name != name:
-        if _exists(conn, data.kind, tag_type, new_name):
-            raise HTTPException(409, f"'{new_name}' already exists. Use Merge to combine them.")
-        _rewrite(conn, data.kind, tag_type, name, new_name)
-        _move_item(conn, data.kind, tag_type, name, new_name)
-        _remember_alias(conn, data.kind, tag_type, name, new_name)
-    if data.description is not None:
-        row = conn.execute(
-            "SELECT id FROM library_items WHERE kind = ? AND tag_type = ? AND name = ?",
-            (data.kind, tag_type, new_name),
-        ).fetchone()
-        desc = _clean(data.description) or None
-        if row:
-            conn.execute("UPDATE library_items SET description = ? WHERE id = ?", (desc, row["id"]))
-        else:
-            conn.execute(
-                "INSERT INTO library_items (kind, tag_type, name, description) VALUES (?,?,?,?)",
-                (data.kind, tag_type, new_name, desc),
-            )
-    conn.commit()
-    return {"name": new_name, "trades": _usage(conn, data.kind, tag_type, new_name)}
+    with IMPORT_LOCK:
+        if new_name != name:
+            if _exists(conn, data.kind, tag_type, new_name):
+                raise HTTPException(409, f"'{new_name}' already exists. Use Merge to combine them.")
+            _rewrite(conn, data.kind, tag_type, name, new_name)
+            _move_item(conn, data.kind, tag_type, name, new_name)
+            _remember_alias(conn, data.kind, tag_type, name, new_name)
+        if data.description is not None:
+            row = conn.execute(
+                "SELECT id FROM library_items WHERE kind = ? AND tag_type = ? AND name = ?",
+                (data.kind, tag_type, new_name),
+            ).fetchone()
+            desc = _clean(data.description) or None
+            if row:
+                conn.execute("UPDATE library_items SET description = ? WHERE id = ?", (desc, row["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO library_items (kind, tag_type, name, description) VALUES (?,?,?,?)",
+                    (data.kind, tag_type, new_name, desc),
+                )
+        conn.commit()
+        return {"name": new_name, "trades": _usage(conn, data.kind, tag_type, new_name)}
 
 
 class ItemMerge(BaseModel):
@@ -323,16 +325,18 @@ class ItemMerge(BaseModel):
 @router.post("/merge")
 def merge_items(data: ItemMerge, conn: sqlite3.Connection = Depends(get_connection)):
     """Merge A into B: every trade using A now uses B, and A is remembered as an alias of B."""
+    from trade_store import IMPORT_LOCK
     tag_type = _check_kind(data.kind, data.tag_type)
     src, dst = _clean(data.source_name), _clean(data.target_name)
     if not src or not dst or src == dst:
         raise HTTPException(400, "Pick two different names")
-    moved = _usage(conn, data.kind, tag_type, src)
-    _rewrite(conn, data.kind, tag_type, src, dst)
-    _move_item(conn, data.kind, tag_type, src, dst)
-    _remember_alias(conn, data.kind, tag_type, src, dst)
-    conn.commit()
-    return {"moved": moved, "target": dst, "trades": _usage(conn, data.kind, tag_type, dst)}
+    with IMPORT_LOCK:
+        moved = _usage(conn, data.kind, tag_type, src)
+        _rewrite(conn, data.kind, tag_type, src, dst)
+        _move_item(conn, data.kind, tag_type, src, dst)
+        _remember_alias(conn, data.kind, tag_type, src, dst)
+        conn.commit()
+        return {"moved": moved, "target": dst, "trades": _usage(conn, data.kind, tag_type, dst)}
 
 
 class ItemDelete(BaseModel):
@@ -345,18 +349,20 @@ class ItemDelete(BaseModel):
 @router.post("/delete")
 def delete_item(data: ItemDelete, conn: sqlite3.Connection = Depends(get_connection)):
     """Delete a name. Trades using it are reassigned to `reassign_to`, or left blank."""
+    from trade_store import IMPORT_LOCK
     tag_type = _check_kind(data.kind, data.tag_type)
     name = _clean(data.name)
     target = _clean(data.reassign_to) or None
     if target == name:
         raise HTTPException(400, "Pick a different name to reassign to")
-    affected = _usage(conn, data.kind, tag_type, name)
-    _rewrite(conn, data.kind, tag_type, name, target)
-    if target:
-        _move_item(conn, data.kind, tag_type, name, target)
-        _remember_alias(conn, data.kind, tag_type, name, target)
-    else:
-        conn.execute("DELETE FROM library_items WHERE kind = ? AND tag_type = ? AND name = ?", (data.kind, tag_type, name))
-        conn.execute("DELETE FROM library_aliases WHERE kind = ? AND tag_type = ? AND canonical = ?", (data.kind, tag_type, name))
-    conn.commit()
-    return {"affected": affected, "reassigned_to": target}
+    with IMPORT_LOCK:
+        affected = _usage(conn, data.kind, tag_type, name)
+        _rewrite(conn, data.kind, tag_type, name, target)
+        if target:
+            _move_item(conn, data.kind, tag_type, name, target)
+            _remember_alias(conn, data.kind, tag_type, name, target)
+        else:
+            conn.execute("DELETE FROM library_items WHERE kind = ? AND tag_type = ? AND name = ?", (data.kind, tag_type, name))
+            conn.execute("DELETE FROM library_aliases WHERE kind = ? AND tag_type = ? AND canonical = ?", (data.kind, tag_type, name))
+        conn.commit()
+        return {"affected": affected, "reassigned_to": target}
