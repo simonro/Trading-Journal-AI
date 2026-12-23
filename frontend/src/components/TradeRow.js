@@ -42,6 +42,7 @@ export default function TradeRow({ trade, openTime, onOpenDetail, customSetups =
     });
 
     if (trade.instrument_type && trade.instrument_type !== 'STOCK') {
+      if (trade.strategy) return <span className="text-muted" style={{ fontSize: 14 }} title="Strategy">{trade.strategy}</span>;
       return <span className="text-faint" style={{ fontSize: 13 }} title="Setups are tagged on stock trades only">—</span>;
     }
 
