@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -41,6 +41,7 @@ from daily_summary import build_daily_context, generate_daily_summary
 from library import router as library_router, init_library_tables, apply_aliases, library_names
 from exitlab.api import router as exitlab_router
 import edge_sync
+import tag_sheet
 import update_check
 
 load_dotenv()
@@ -88,6 +89,8 @@ app.include_router(library_router)
 app.include_router(exitlab_router)
 # Edge Trader for Schwab sync: acts only on a POST from Edge Trader's Apply (backend/edge_sync.py)
 app.include_router(edge_sync.router)
+# Bulk tagging through a spreadsheet: preview and apply (backend/tag_sheet.py)
+app.include_router(tag_sheet.router)
 
 
 @app.get("/api/update")
@@ -751,6 +754,21 @@ def list_trades(
         result = result[:limit]
 
     return result
+
+
+@app.get("/api/tag-sheet")
+def export_tag_sheet(
+    account_id: list[int] | None = Depends(account_ids),
+    instrument_type: str | None = Query(None),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    ticker: str | None = Query(None),
+    conn: sqlite3.Connection = Depends(get_connection),
+):
+    """The trades Trade View is showing, as a CSV to label in a spreadsheet (see tag_sheet.py)."""
+    trades = list_trades(account_id, instrument_type, date_from, date_to, ticker, False, None, conn)
+    return Response(tag_sheet.to_csv(conn, trades), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="trades-to-tag.csv"'})
 
 
 @app.post("/api/trades", status_code=201)

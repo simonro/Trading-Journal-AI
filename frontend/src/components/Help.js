@@ -164,6 +164,7 @@ const FEATURES = [
     description: 'Full trade log with filtering by date range, ticker, side, and strategy. Click any row to open execution detail and AI-generated coaching.',
     tips: [
       'Use the date filter to isolate a specific setup or time period.',
+      'Tag in bulk downloads the trades on screen as a CSV. Fill in setups, strategies and tags in a spreadsheet, upload it, and check the preview before it saves.',
       'The AI coaching tab inside each trade pulls context from your diary and provides specific feedback.',
       'Trade charts open on the trade day 9:30-16:00 for 1m to 15m, the last month for 30m and 1H, and the last year for Daily and Weekly.',
       'Click Buy fill, Sell fill, VWAP, SL or Target above the chart to hide or show it.',

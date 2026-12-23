@@ -246,7 +246,8 @@ Trade reconstruction, P&L, commissions, statistics, and other core trading calcu
   the month beside your recent trades and open positions, and a tabbed breakdown by time of day,
   day of week and strategy
 - **Exit Lab**: replays your stock trades on minute prices to compare alternative exits in R and dollars, per trade and across all trades
-- **Trade View**: every trade with executions, playbook setup tags, MFE/MAE and exit efficiency, its AI analysis and an intraday chart with your fills on it. The gear on each row moves a trade to another account (its notes and tags go with it) or deletes it
+- **Trade View**: every trade with executions, playbook setup tags, MFE/MAE and exit efficiency, its AI analysis and an intraday chart with your fills on it. The gear on each row moves a trade to another account (its notes and tags go with it) or deletes it.
+  **Tag in bulk** labels many trades at once from a spreadsheet (see [Tag trades in bulk](#tag-trades-in-bulk))
 - **Accounts**: tick several accounts in the header menu to see them together, or delete an account (the database is backed up first)
 - **Reports**: breakdowns by day of week, time of day, hold time, setup, grade, symbol, side, emotion,
   plus a Sources & Tags tab that scores where your ideas come from. One switch flips the whole page
@@ -465,6 +466,24 @@ different, [open an issue](https://github.com/simonro/Trading-Journal-AI/issues/
 export that has the account numbers and personal details removed (a few days of fills is enough).
 The column readers for Tradovate, NinjaTrader, TopstepX and Webull are based on LuxAlgo's MIT-licensed
 trade-journal importers; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Tag trades in bulk
+
+For labeling a backlog of imported trades, or bringing over tags you already keep in a spreadsheet:
+
+1. In **Trade View**, set the filters you want and click **Tag in bulk**, then **Download**. You get a
+   CSV with one row per trade.
+2. Open it in Google Sheets or Excel and fill in any of `setup`, `strategy`, `source`, `setup_tags`,
+   `execution_tags`, `mistake_tags`, `emotion_tags` and `outcome_tags`. Separate two tags with a
+   semicolon. Leave the other columns as they are: `trade_id`, `ticker` and `date` are required, and
+   they are how the journal finds each trade again. Save it as CSV.
+3. Upload it in the same dialog. A preview lists every change, the names that are new to your
+   journal and any row it cannot match. Nothing is saved until you click **Update**.
+
+A blank cell changes nothing, and tags are only added, never removed. A different setup, strategy or
+source replaces the one on the trade, and the preview shows both. Setups are for stock trades; use
+`strategy` for options and futures. Fills and P&L are never touched. Before each update the database is
+copied to `tag-backups` next to it (the last 10 are kept).
 
 ## Importing from a broker that is not listed
 
