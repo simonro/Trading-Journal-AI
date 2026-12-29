@@ -74,6 +74,9 @@ class Spec:
     # a fill (cash movements, cancelled orders), or a short reason string for a row that
     # is a trade the journal cannot book yet (counted and named in a warning).
     prepare: Callable[[dict], dict | str | None] | None = None
+    # The program writes the file in the PC's regional format: ; or tab between columns,
+    # decimal commas, day-first dates (a German PC: ES 12-26;Buy;1;5812,25;24.11.2026 09:30:00).
+    regional: bool = False
 
 
 SPECS = [
@@ -106,6 +109,7 @@ SPECS = [
         price=['price'], timestamp=['time'],
         fees=[['commission']],
         account=['account', 'accountdisplayname', 'accountname'], futures_only=True,
+        regional=True,
     ),
     Spec(
         key='webull', label='Webull',
@@ -265,22 +269,40 @@ LABELS = {s.key: s.label for s in SPECS}
 
 # ── Reading the CSV ───────────────────────────────────────────────────────────
 
-def _records(content: str, spec: 'Spec | None' = None) -> tuple[list[str], list[tuple[int, dict]]]:
-    """Header (normalized) and (line number, {normalized header: value}) per data row.
-    The header is the first of the opening rows that a reader recognises (Power E*TRADE
-    puts a title line above it), else the first non-empty row."""
-    rows = list(csv.reader(io.StringIO(content.lstrip('\ufeff'))))
-    at = None
-    for i, r in enumerate(rows[:15]):
-        cols = [_norm(h) for h in r]
-        if any(_header_matches(cols, s) for s in ([spec] if spec else SPECS)):
-            at = i
+def _records(content: str, spec: 'Spec | None' = None) -> tuple[list[str], list[tuple[int, dict]], str]:
+    """Header (normalized), (line number, {normalized header: value}) per data row, and the
+    column delimiter. The header is the first of the opening rows that a reader recognises
+    (Power E*TRADE puts a title line above it), else the first non-empty row."""
+    text = content.lstrip('\ufeff')
+    specs = [spec] if spec else SPECS
+    tables = {}
+    delimiter = at = None
+    for d in ((',', ';', '\t') if any(s.regional for s in specs) else (',',)):
+        try:
+            tables[d] = list(csv.reader(io.StringIO(text), delimiter=d))
+        except csv.Error:
+            if d == ',':
+                raise
+            continue                                  # a comma file with quoted text that ; or tab would cut
+        for i, r in enumerate(tables[d][:15]):
+            cols = [_norm(h) for h in r]
+            if any(_header_matches(cols, s) for s in specs if d == ',' or s.regional):
+                delimiter, at = d, i
+                break
+        if at is not None:
             break
     if at is None:
-        at = next((i for i, r in enumerate(rows) if any(c.strip() for c in r)), None)
+        # Not recognised. For a chosen regional reader, split the way that gives the most
+        # columns, so the error names the column that is really missing.
+        first = {d: next((i for i, r in enumerate(rows) if any(c.strip() for c in r)), None)
+                 for d, rows in tables.items()}
+        delimiter = max(tables, key=lambda d: len(tables[d][first[d]]) if first[d] is not None else 0) if spec else ','
+        at = first[delimiter]
     if at is None:
-        return [], []
+        return [], [], ','
+    rows = tables[delimiter]
     header = [_norm(h) for h in rows[at]]
+    named = max((i + 1 for i, h in enumerate(rows[at]) if h.strip()), default=0)   # NinjaTrader ends its lines with a ;
     out = []
     for n, cells in enumerate(rows[at + 1:], start=at + 2):
         if not any(c.strip() for c in cells):
@@ -289,8 +311,10 @@ def _records(content: str, spec: 'Spec | None' = None) -> tuple[list[str], list[
         for i, h in enumerate(header):
             if h and h not in rec:
                 rec[h] = cells[i].strip() if i < len(cells) else ''
+        if any(c.strip() for c in cells[named:]):
+            rec['_extra'] = 'yes'                     # more values than columns: something is shifted
         out.append((n, rec))
-    return header, out
+    return header, out, delimiter
 
 
 MONTH_NUMBERS = {m: i for i, m in enumerate(
@@ -335,15 +359,27 @@ def _header_matches(header: list[str], spec: Spec) -> bool:
 
 
 def detect(content: str) -> str | None:
-    header, _ = _records(content[:20000])
+    header, _, delimiter = _records(content[:20000])
     for spec in SPECS:
-        if _header_matches(header, spec):
+        if (delimiter == ',' or spec.regional) and _header_matches(header, spec):
             return spec.key
     return None
 
 
+def finished_trades_report(content: str) -> str | None:
+    """What to tell the user when the file is NinjaTrader's Trades report: one row per
+    finished trade, not per fill, so the importer cannot use it. None for any other file."""
+    header, _, _ = _records(content[:20000], SPEC_BY_KEY['ninjatrader'])
+    if not {'tradenumber', 'instrument', 'entryprice', 'exitprice', 'entrytime', 'exittime'} <= set(header):
+        return None
+    return ("This is NinjaTrader's Trades report, which lists finished trades instead of fills. "
+            "Import the Executions grid instead: in the Control Center open the Executions tab, "
+            "right-click the grid and export it to CSV. The journal builds the trades from it, "
+            "so the Trades report is not needed.")
+
+
 def missing_columns(content: str, key: str) -> list[str]:
-    header, _ = _records(content[:20000], SPEC_BY_KEY[key])
+    header, _, _ = _records(content[:20000], SPEC_BY_KEY[key])
     cols = set(header)
     return ['/'.join(g) for g in SPEC_BY_KEY[key].required if not any(a in cols for a in g)]
 
@@ -361,6 +397,46 @@ def _number(text: str) -> float | None:
     except ValueError:
         return None
     return -v if neg else v
+
+
+def _uses_decimal_comma(values: list[str], us_style: bool) -> bool:
+    """Whether a regional file writes 28256,75 (True) or 28256.75. One mark followed by
+    exactly three digits (1,085) could be either; the file's other numbers settle it. If they
+    do not, a US-style file (commas between columns, no regional date) reads it as thousands
+    and any other file is refused."""
+    found, unclear = set(), ''
+    for v in values:
+        digits = re.search(r'[.,]?\d(?:.*\d)?', v)     # leaves out the dot of "1,55 kr."
+        v = digits.group(0) if digits else ''
+        marks = re.findall(r'[.,]', v)
+        if not marks:
+            continue
+        last = marks[-1]
+        if len(set(marks)) == 1 and len(marks) > 1:
+            found.add('.' if last == ',' else ',')          # 1.231.400: the mark groups thousands
+        elif len(marks) > 1 or len(re.findall(r'\d', v[v.rindex(last):])) != 3 or re.match(r'0?[.,]', v):
+            found.add(last)                                 # 0,999 and ,625 cannot be thousands
+        else:
+            unclear = unclear or v
+    if len(found) == 2:
+        raise ValueError("The numbers in this file mix decimal commas and decimal points, so they cannot be read safely.")
+    if not found and unclear and not us_style:
+        raise ValueError(f"'{unclear}' in this file could be a decimal or a thousands number, and nothing else in "
+                         "the file tells which, so it cannot be read safely. Copy the fills into the generic "
+                         "template with decimal points instead.")
+    return found == {','}
+
+
+def _plain_number(text: str) -> str:
+    """'28.256,75' or '28 256,75' -> '28256.75', for a file that uses decimal commas."""
+    return re.sub(r'[\s.]', '', text).replace(',', '.')
+
+
+def _slash_date(text: str) -> str:
+    """'24.12.2026 12:51:29', '24-12-2026 ...' and '24122026 ...' with slashes; anything else as is."""
+    m = (re.match(r'^(\d{1,2})[.-](\d{1,2})[.-](\d{4})(\s.*)$', text)
+         or re.match(r'^(\d{2})(\d{2})(20\d{2})(\s.*)$', text))
+    return f"{m.group(1)}/{m.group(2)}/{m.group(3)}{m.group(4)}" if m else text
 
 
 def _side(text: str) -> str | None:
@@ -383,10 +459,11 @@ _DT_FORMATS = [
 _DT_FORMATS_DAYFIRST = [f.replace('%m/%d', '%d/%m') for f in _DT_FORMATS]
 
 
-def slash_date_order(values: list[str]) -> str:
-    """'dmy' when a slash date in the file can only be day-first (13/05/2026), else 'mdy'.
-    NinjaTrader writes dates in the PC's locale; a file where every day is the 12th or
-    earlier cannot be told apart and is read month-first, the US default."""
+def slash_date_order(values: list[str], default: str = 'mdy') -> tuple[str, bool]:
+    """('dmy' or 'mdy', whether the dates prove it). A slash date that can only be day-first
+    (13/05/2026) or month-first (05/13/2026) proves the order for the whole file. NinjaTrader
+    writes dates in the PC's locale; a file where every day is the 12th or earlier cannot be
+    told apart and is read in the `default` order."""
     day_first = month_first = False
     for v in values:
         m = re.match(r'^\s*(\d{1,2})/(\d{1,2})/\d{2,4}', v)
@@ -396,7 +473,9 @@ def slash_date_order(values: list[str]) -> str:
             month_first |= b > 12
     if day_first and month_first:
         raise ValueError("The dates in this file mix day-first and month-first order, so they cannot be read safely.")
-    return 'dmy' if day_first else 'mdy'
+    if day_first or month_first:
+        return ('dmy' if day_first else 'mdy'), True
+    return default, False
 
 
 def parse_timestamp(text: str, zone: str, order: str = 'mdy') -> datetime | None:
@@ -501,7 +580,7 @@ def parse_rows(content: str, key: str, zone: str = DEFAULT_TIMEZONE,
         ZoneInfo(zone)
     except Exception:
         raise ValueError(f"Unknown timezone '{zone}'.")
-    header, records = _records(content, spec)
+    _, records, delimiter = _records(content, spec)
 
     skipped_kinds: dict[str, int] = {}
     if spec.prepare:
@@ -521,6 +600,32 @@ def parse_rows(content: str, key: str, zone: str = DEFAULT_TIMEZONE,
                               "cash settlements, expirations reported without a fill, futures). A position they "
                               "touch may stay open; adjust it by hand.")
 
+    date_default, all_dates = 'mdy', None
+    if spec.regional:
+        times = [_pick(rec, spec.timestamp) for _, rec in records]
+        us_style = delimiter == ',' and all(_slash_date(t) == t for t in times)
+        # Checked before the account question: in a shifted row even that column holds something
+        # else. A US-style file may have a comma in an account name, after the columns read here.
+        shifted = [n for n, rec in records if rec.get('_extra')]
+        if shifted and not us_style:
+            raise ValueError(f"{len(shifted)} row(s) have more values than the header has columns, so nothing was "
+                             f"imported (line {', '.join(map(str, shifted[:8]))}{'...' if len(shifted) > 8 else ''}).")
+        number_columns = {c for group in (spec.quantity, spec.price, *spec.fees) for c in group}
+        numbers = [rec[c] for _, rec in records for c in number_columns if rec.get(c)]
+        decimal_comma = _uses_decimal_comma(numbers, us_style)
+        # Only a file in the US style may be month-first without the dates proving it.
+        if decimal_comma or not us_style:
+            date_default = 'dmy'
+        all_dates = [_slash_date(t) for t in times]   # every account's rows: one PC wrote them all
+        for _, rec in records:
+            rec['_file'] = dict(rec)                  # the file's own text, for the error messages
+            for c in spec.timestamp:
+                if rec.get(c):
+                    rec[c] = _slash_date(rec[c])
+            for c in number_columns:
+                if decimal_comma and rec.get(c):
+                    rec[c] = _plain_number(rec[c])
+
     # Rows with something filled. A partly filled order that was then cancelled still
     # filled shares, so the filled quantity decides, not the status.
     fills_raw = []
@@ -529,7 +634,10 @@ def parse_rows(content: str, key: str, zone: str = DEFAULT_TIMEZONE,
         if key == 'webull' and '/' in qty_text:
             qty_text = qty_text.split('/')[0]          # "Filled/Total Qty" = "5/10"
         qty = _number(qty_text) if qty_text else None
-        if qty is None or abs(qty) < 1e-12:
+        # Every buy or sell in NinjaTrader's grid is a fill, so one whose size cannot be read is
+        # reported below instead of left out. (A repeated header or a total has no side.)
+        unreadable_fill = spec.regional and qty is None and _side(_pick(rec, spec.side))
+        if (qty is None or abs(qty) < 1e-12) and not unreadable_fill:
             continue
         if spec.filled_marker and not _pick(rec, spec.filled_marker):
             continue
@@ -559,13 +667,23 @@ def parse_rows(content: str, key: str, zone: str = DEFAULT_TIMEZONE,
     elif len(accounts) > 1:
         raise SourceAccountsError(accounts)
 
-    order_of_dates = slash_date_order([_pick(rec, spec.timestamp) for _, rec, _ in fills_raw])
+    dates = [_pick(rec, spec.timestamp) for _, rec, _ in fills_raw]
+    order_of_dates, proven = slash_date_order(all_dates or dates, date_default)
     if order_of_dates == 'dmy' and warnings is not None:
-        warnings.append("Dates in this file are day-first (day/month/year) and were read that way.")
+        example = next((i for i, d in enumerate(dates) if re.match(r'^\d{1,2}/', d)), None)
+        when = parse_timestamp(dates[example], DEFAULT_TIMEZONE, 'dmy') if example is not None else None
+        if proven:
+            warnings.append("Dates in this file are day-first (day/month/year) and were read that way.")
+        elif when:
+            text = _pick(fills_raw[example][1].get('_file') or fills_raw[example][1], spec.timestamp)
+            warnings.append(f"Dates in this file were read day-first (day/month/year), so '{text}' is "
+                            f"{when.day} {when:%B %Y}. The file does not prove that order: check that the "
+                            "trades are on the right days.")
 
     problems, parsed = [], []
     for order, (n, rec, qty_text) in enumerate(fills_raw):
         why = []
+        shown = rec.get('_file') or rec
         raw_symbol = _pick(rec, spec.symbol)
         action = _side(_pick(rec, spec.side))
         qty = _number(qty_text) if qty_text else None
@@ -580,11 +698,11 @@ def parse_rows(content: str, key: str, zone: str = DEFAULT_TIMEZONE,
         if not action:
             why.append(f"side '{_pick(rec, spec.side)}' is not buy or sell")
         if qty is None or qty == 0:
-            why.append(f"quantity '{qty_text}' is not a number above zero")
+            why.append(f"quantity '{_pick(shown, spec.quantity) if spec.regional else qty_text}' is not a number above zero")
         if price is None or price < 0 or (price == 0 and not rec.get('_zero_ok')):
-            why.append(f"price '{price_text}' is not a number above zero")
+            why.append(f"price '{_pick(shown, spec.price) if spec.regional else price_text}' is not a number above zero")
         if when is None:
-            why.append(f"time '{_pick(rec, spec.timestamp)}' could not be read")
+            why.append(f"time '{_pick(shown, spec.timestamp)}' could not be read")
 
         fees = 0.0
         for group in spec.fees:
@@ -592,7 +710,7 @@ def parse_rows(content: str, key: str, zone: str = DEFAULT_TIMEZONE,
             if v:
                 f = _number(v)
                 if f is None:
-                    why.append(f"fee '{v}' is not a number")
+                    why.append(f"fee '{_pick(shown, group)}' is not a number")
                 else:
                     fees += abs(f)
 

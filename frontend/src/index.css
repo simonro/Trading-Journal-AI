@@ -1316,3 +1316,23 @@ button.month-card:active { transform: translateY(1px); }
 /* the table takes focus after a delete; show it only for keyboard users */
 .trades-panel:focus { outline: none; }
 .trades-panel:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+
+/* Tag in bulk (Trade View): download a sheet, label it, preview, apply */
+.tag-sheet { width: 680px; }
+.tag-sheet:focus { outline: none; }
+.tag-steps { margin: var(--space-4) 0 0; padding: 0; list-style: none; counter-reset: tag-step; display: grid; gap: var(--space-5); }
+.tag-steps > li { counter-increment: tag-step; display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: var(--space-1) var(--space-2); }
+.tag-steps > li::before { content: counter(tag-step) "."; grid-row: 1 / span 3; font-weight: 600; color: var(--text-secondary); }
+.tag-steps h3 { margin: 0; font-size: var(--fs-body, 15px); font-weight: 600; color: var(--text-primary); }
+.tag-steps p, .tag-sheet-note { margin: 0; max-width: 68ch; font-size: var(--fs-small); line-height: 1.5; color: var(--text-secondary); }
+.tag-steps .btn { justify-self: start; margin-top: var(--space-2); }
+.tag-sheet-summary { margin: var(--space-3) 0 var(--space-2); font-size: 16px; color: var(--text-primary); }
+.tag-sheet-summary:focus { outline: none; }
+.tag-sheet h3.tag-sheet-head { margin: var(--space-5) 0 var(--space-2); font-size: var(--fs-small); font-weight: 600; color: var(--text-primary); }
+.tag-sheet-list { margin: 0; padding: 0; list-style: none; font-size: var(--fs-small); line-height: 1.6; color: var(--text-secondary); overflow-wrap: anywhere; }
+.tag-sheet-list strong { font-weight: 600; color: var(--text-primary); }
+.tag-sheet-scroll { max-height: 240px; overflow: auto; border: 1px solid var(--divider); border-radius: var(--radius-md); }
+.tag-sheet-scroll table { font-size: var(--fs-small); }
+.tag-sheet-scroll td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.tag-sheet-scroll td:first-child { white-space: nowrap; }
+.tag-sheet-scroll:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }

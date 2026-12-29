@@ -2,7 +2,8 @@
 
 Alpaca has no futures, so /ES, /MES, /NQ, /MNQ (and any other contract Schwab lists) chart from
 Schwab instead, at the contract's real prices. The exact contract ('/ESZ26') is asked first; an
-expired one that Schwab no longer serves falls back to the continuous root ('/ES').
+expired one that Schwab no longer serves falls back to the continuous root ('/ES'). When Schwab
+gives nothing, main.get_chart charts a labelled ETF stand-in from Alpaca for the index futures.
 
 Optional. Needs the schwabdev package (pip install schwabdev) and a Schwab developer app.
 Keys: SCHWAB_APP_KEY / SCHWAB_APP_SECRET, from backend/.env or the .env file SCHWAB_ENV_FILE points
@@ -187,13 +188,14 @@ def bars(ticker: str, timeframe: str, start: datetime, end: datetime) -> tuple[l
     symbols = [ticker.upper()]
     if root_of(ticker) != ticker.upper():
         symbols.append(root_of(ticker))
+    # The asked size on the contract, then on its root. Only then 5 minutes: 1-minute history is
+    # shorter, so an older day still charts at 5m.
+    tries = [(sym, freq, n) for sym in symbols]
+    if freq_type == "minute" and freq == 1:
+        tries += [(sym, 5, 1) for sym in symbols]
     candles, used = [], symbols[0]
-    for sym in symbols:
+    for sym, freq, n in tries:
         candles = _price_history(sym, freq_type, freq, start, end)
-        if not candles and freq_type == "minute" and freq == 1:
-            # 1-minute history is shorter than 5-minute: an older day still charts at 5m.
-            candles = _price_history(sym, freq_type, 5, start, end)
-            freq, n = 5, 1
         if candles:
             used = sym
             break

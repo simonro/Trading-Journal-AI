@@ -84,6 +84,18 @@ const TIMEFRAMES = [
   { id: '1Day', label: 'Daily' },
   { id: '1Week', label: 'Weekly' },
 ];
+const TIMEFRAME_IDS = new Set(TIMEFRAMES.map(t => t.id));
+export const TIMEFRAME_STORAGE_KEY = 'journal-chart-timeframe';
+// Restore the last chosen chart timeframe, falling back safely if storage is missing,
+// corrupt, or blocked (e.g. private browsing).
+function loadSavedTimeframe(fallback) {
+  try {
+    const saved = localStorage.getItem(TIMEFRAME_STORAGE_KEY);
+    return saved && TIMEFRAME_IDS.has(saved) ? saved : fallback;
+  } catch {
+    return fallback;
+  }
+}
 const TF_MINUTES = { '1Min': 1, '3Min': 3, '5Min': 5, '10Min': 10, '15Min': 15, '30Min': 30, '1Hour': 60 };
 const WIDE_RANGE_TFS = new Set(['1Day', '1Week']);
 // How many calendar days of backward history each timeframe will load before
@@ -176,10 +188,17 @@ export default function TradingChart({
 }) {
   const containerRef = useRef(null);
   const chartRef = useRef(null);
-  const [timeframe, setTimeframe] = useState(defaultTimeframe);
+  const [timeframe, setTimeframe] = useState(() => loadSavedTimeframe(defaultTimeframe));
   const [bars, setBars] = useState([]);
-  const [daysBack, setDaysBack] = useState(() => INITIAL_DAYS_BACK[defaultTimeframe] || 1);
+  const [daysBack, setDaysBack] = useState(() => INITIAL_DAYS_BACK[timeframe] || 1);
+  const selectTimeframe = (id) => {
+    setTimeframe(id);
+    try { localStorage.setItem(TIMEFRAME_STORAGE_KEY, id); } catch { /* private window */ }
+  };
   const [warning, setWarning] = useState(null);
+  // Futures only: the bars are the contract's own prices (Schwab), or the ETF that stands in for it.
+  const [contractPrices, setContractPrices] = useState(false);
+  const [standIn, setStandIn] = useState(null);
   const [loading, setLoading] = useState(true);
   const isWide = WIDE_RANGE_TFS.has(timeframe);
   const [visible, setVisible] = useState(DEFAULT_VISIBLE);
@@ -239,9 +258,14 @@ export default function TradingChart({
     }
 
     const isInitialLoad = isInitialFetchRef.current;
-    if (isInitialLoad) { setLoading(true); setBars([]); setWarning(null); }
+    if (isInitialLoad) { setLoading(true); setBars([]); setWarning(null); setStandIn(null); }
     chartApi.get(ticker, date, timeframe, daysBack)
-      .then(r => { setBars(r.data.bars || []); setWarning(r.data.warning || null); })
+      .then(r => {
+        setBars(r.data.bars || []);
+        setWarning(r.data.warning || null);
+        setContractPrices(r.data.source === 'schwab');
+        setStandIn(r.data.stand_in ? r.data.ticker : null);
+      })
       .catch(() => { if (isInitialLoad) setWarning('Failed to load chart data'); })
       .finally(() => {
         if (isInitialLoad) setLoading(false);
@@ -434,12 +458,13 @@ export default function TradingChart({
     // ── Edge Trader: stop and target over time, and notes ───────────────
     // Same intraday-only rule as the fill markers. Stop and target prices are the
     // traded instrument's, so they are drawn only where the chart shows that
-    // instrument (stocks), not an option's or future's underlying.
+    // instrument (stocks, and futures at the contract's own prices), not an
+    // option's underlying or the ETF standing in for a future.
     const times = candleData.map(c => c.time);
     let notes = [];
     const nextOverlay = { ...NO_OVERLAY };
     if (!isWide && times.length && events.length) {
-      const stockLike = !instrumentType || instrumentType === 'STOCK';
+      const stockLike = !instrumentType || instrumentType === 'STOCK' || contractPrices;
       if (stockLike) {
         const entryQty = entryFills.reduce((s, f) => s + (f.qty || 0), 0);
         const exitQty = exitFills.reduce((s, f) => s + (f.qty || 0), 0);
@@ -484,10 +509,10 @@ export default function TradingChart({
     applyLayers(layersRef.current, visibleRef.current);
 
     // ── Timeline highlight ───────────────────────────────────────────────
-    // Price line only where the chart shows the traded instrument (stocks), the
+    // Price line only where the chart shows the traded instrument, the
     // same rule as the stop and target history.
     const hlLevels = levelTheme(T);
-    const hlStockLike = !instrumentType || instrumentType === 'STOCK';
+    const hlStockLike = !instrumentType || instrumentType === 'STOCK' || contractPrices;
     const hlBucketSec = (TF_MINUTES[timeframe] || 5) * 60;
     drawHlLineRef.current = () => {
       const layers = layersRef.current;
@@ -631,7 +656,7 @@ export default function TradingChart({
       chart.remove();
       chartRef.current = null;
     };
-  }, [bars, executions, side, analysis, events, instrumentType, height, loading, date, timeframe, isWide, daysBack]);
+  }, [bars, executions, side, analysis, events, instrumentType, contractPrices, height, loading, date, timeframe, isWide, daysBack]);
 
   useEffect(() => {
     visibleRef.current = visible;
@@ -657,7 +682,7 @@ export default function TradingChart({
         marginBottom: 8, flexWrap: 'wrap', gap: 8,
       }}>
         <h2 className="section-title" style={{ fontSize: 17 }}>
-          {ticker} · {TIMEFRAMES.find(t => t.id === timeframe)?.label} Chart · <span className="num text-muted" style={{ fontWeight: 500 }}>{date}</span>
+          {standIn ? `${standIn} (stand-in for ${ticker})` : ticker} · {TIMEFRAMES.find(t => t.id === timeframe)?.label} Chart · <span className="num text-muted" style={{ fontWeight: 500 }}>{date}</span>
         </h2>
         <div className="seg" role="group" aria-label="Chart timeframe">
           {TIMEFRAMES.map(tf => (
@@ -666,7 +691,7 @@ export default function TradingChart({
               key={tf.id}
               className="seg-btn"
               aria-pressed={timeframe === tf.id}
-              onClick={() => setTimeframe(tf.id)}
+              onClick={() => selectTimeframe(tf.id)}
             >
               {tf.label}
             </button>

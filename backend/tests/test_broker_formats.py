@@ -500,3 +500,256 @@ def test_reimporting_a_file_with_a_flip_changes_nothing(client):
     assert second["imported"] == 0
     assert after == before
     assert not any("opened before this file" in w for w in second.get("warnings", []))
+
+
+# ── NinjaTrader in the PC's regional format (issue #74; header copied, rows our own) ──
+
+NINJA_HEAD = ("Instrument;Action;Quantity;Price;Time;ID;E/X;Position;Order ID;Name;Commission;Rate;"
+              "Account display name;Connection;")
+
+
+def first_price(trade):
+    return json.loads(trade["executions"])[0]["price"]
+
+
+def ninja_regional(date="05112026", decimal=",", fills=ES_DAY):
+    """The same /ES day, newest first, as NinjaTrader 8 exports it on a German PC."""
+    rows = []
+    for i, (t, side, q, px) in enumerate(fills):
+        price, fee = px.replace(".", decimal), f"{FEE_PER_CONTRACT * q:.2f} $".replace(".", decimal)
+        rows.append(f"ES 12-26;{side};{q};{price};{date} {t};id{i};Entry;-;o{i};Entry;{fee};1;Sim101;Sim;")
+    return "\n".join([NINJA_HEAD] + rows[::-1]) + "\n"
+
+
+@pytest.mark.parametrize("date,decimal", [
+    ("05112026", ","), ("05.11.2026", ","), ("05/11/2026", ","), ("05-11-2026", ","),
+    ("2026-11-05", ","), ("05.11.2026", "."), ("05112026", "."), ("5-11-2026", "."), ("05/11/2026", "."),
+])
+@pytest.mark.parametrize("broker", ["auto", "ninjatrader"])
+def test_ninjatrader_regional_formats_give_the_same_trades(date, decimal, broker):
+    warnings = []
+    trades, _ = parse_broker_csv(ninja_regional(date, decimal), broker, account_id=1, warnings=warnings)
+    assert gross_in_order(trades) == EXPECTED_GROSS
+    contracts = sum(q for _, _, q, _ in ES_DAY)
+    assert round(sum(t["commissions"] for t in trades), 2) == round(FEE_PER_CONTRACT * contracts, 2)
+    assert {e["date"] for t in trades for e in json.loads(t["executions"])} == {"2026-11-05"}
+    # 5 November could also be 11 May: the file does not prove the order, so say how it was read
+    assert any("is 5 November 2026. The file does not prove that order" in w
+               for w in warnings) is (date != "2026-11-05")
+
+
+def test_ninjatrader_tab_separated():
+    trades, _ = parse_broker_csv(ninja_regional().replace(";", "\t"), "auto", account_id=1)
+    assert gross_in_order(trades) == EXPECTED_GROSS
+
+
+def test_ninjatrader_dates_that_prove_their_order():
+    warnings = []
+    trades, _ = parse_broker_csv(ninja_regional("24112026"), "auto", account_id=1, warnings=warnings)
+    assert {t["date"] for t in trades} == {"2026-11-24"}
+    assert warnings == ["Dates in this file are day-first (day/month/year) and were read that way."]
+    # month-first can only be right here, decimal commas or not
+    trades, _ = parse_broker_csv(ninja_regional("11/24/2026"), "auto", account_id=1)
+    assert {t["date"] for t in trades} == {"2026-11-24"}
+
+
+@pytest.mark.parametrize("price", ["28.256,75", "28 256,75", "28\u202f256,75", "28256,75"])
+def test_ninjatrader_decimal_comma_with_grouped_thousands(price):
+    fills = [("09:30:00", "Buy", 1, "28250.00"), ("09:31:00", "Sell", 1, "28256.75")]
+    content = ninja_regional(fills=fills).replace("28256,75", price)
+    trades, _ = parse_broker_csv(content, "auto", account_id=1)
+    assert [t["gross_pnl"] for t in trades] == [337.5]                    # 6.75 pts x $50
+
+
+def test_ninjatrader_quoted_decimal_comma_is_not_a_thousands_comma():
+    content = ("Instrument,Action,Quantity,Price,Time,ID,E/X,Commission,Account\n"
+               'MES 12-26,Buy,1,"7400,25",13/11/2026 09:30:00,1,Entry,"0,62 $",Sim101\n'
+               'MES 12-26,Sell,1,"7402,25",13/11/2026 09:35:00,2,Exit,"0,62 $",Sim101\n')
+    trades, _ = parse_broker_csv(content, "ninjatrader", account_id=1)
+    assert [(first_price(t), t["gross_pnl"], t["commissions"]) for t in trades] == [(7400.25, 10.0, 1.24)]
+
+
+def test_ninjatrader_us_thousands_commas_still_read():
+    content = ("Instrument,Action,Quantity,Price,Time,ID,E/X,Commission,Account\n"
+               'NQ 12-26,Buy,1,"28,250",11/5/2026 09:30:00,1,Entry,,Sim101\n'
+               'NQ 12-26,Sell,1,"28,256",11/5/2026 09:35:00,2,Exit,,Sim101\n')
+    trades, _ = parse_broker_csv(content, "ninjatrader", account_id=1)
+    assert [(first_price(t), t["gross_pnl"]) for t in trades] == [(28250.0, 120.0)]
+
+
+def test_ninjatrader_numbers_that_cannot_be_told_apart_are_refused():
+    head = NINJA_HEAD + "\n"
+    row = "NG 01-27;{};1;{};24112026 09:3{}:00;{};Entry;-;o;Entry;{};1;Sim101;Sim;\n"
+    unclear = head + row.format("Buy", "3,123", 0, 1, "") + row.format("Sell", "3,125", 1, 2, "")
+    with pytest.raises(ValueError, match="'3,123' in this file could be a decimal or a thousands number"):
+        parse_broker_csv(unclear, "ninjatrader", account_id=1)
+    # one commission settles it
+    trades, _ = parse_broker_csv(unclear.replace("Entry;;1;", "Entry;1,55 $;1;"), "ninjatrader", account_id=1)
+    assert [(first_price(t), t["gross_pnl"]) for t in trades] == [(3.123, 20.0)]
+    mixed = head + row.format("Buy", "3.1230", 0, 1, "1,55 $") + row.format("Sell", "3.1250", 1, 2, "1,55 $")
+    with pytest.raises(ValueError, match="mix decimal commas and decimal points"):
+        parse_broker_csv(mixed, "ninjatrader", account_id=1)
+
+
+@pytest.mark.parametrize("broker", ["auto", "ninjatrader"])
+@pytest.mark.parametrize("delimiter", [";", ","])
+def test_ninjatrader_trades_report_says_to_export_the_executions(broker, delimiter):
+    report = ("Trade number;Instrument;Account;Strategy;Market pos.;Qty;Entry price;Exit price;Entry time;"
+              "Exit time;Entry name;Exit name;Profit;Cum. net profit;Commission;MFE;MAE;ETD;Bars;\n"
+              "1;NQ 12-26;Sim101;;Long;1;28250;28256;05112026 09:30:00;05112026 09:31:00;Entry;Stop1;"
+              "116 $;116 $;4 $;120 $;0 $;4 $;0;\n").replace(";", delimiter)
+    with pytest.raises(ValueError, match="NinjaTrader's Trades report.*Import the Executions grid instead"):
+        parse_broker_csv(report, broker, account_id=1)
+
+
+def test_ninjatrader_missing_column_is_named_in_a_semicolon_file():
+    content = ninja_regional().replace(";Time;", ";When;")
+    with pytest.raises(ValueError, match=r"\(missing: time\)"):
+        parse_broker_csv(content, "ninjatrader", account_id=1)
+
+
+def test_only_ninjatrader_reads_semicolons():
+    # the other readers treat commas as thousands, so 7400,25 must not reach them
+    content = tradovate_day().replace(",", ";")
+    assert detect_broker(content) is None
+    with pytest.raises(ValueError, match="does not have the columns of a Tradovate export"):
+        parse_broker_csv(content, "tradovate", account_id=1)
+
+
+def test_ninjatrader_regional_file_imported_twice_adds_nothing(client):
+    first = post(client, ninja_regional(), broker="auto", timezone="Europe/Berlin").json()
+    assert first["imported"] == len(EXPECTED_GROSS)
+    again = post(client, ninja_regional(), broker="ninjatrader").json()
+    assert (again["imported"], again["skipped"]) == (0, len(ES_DAY))
+
+
+@pytest.mark.parametrize("date", ["05112026", "05.11.2026", "05/11/2026", "5-11-2026"])
+@pytest.mark.parametrize("fee", ["0 $", "4 $", ""])
+def test_ninjatrader_whole_numbers_still_read_day_first(date, fee):
+    # YM trades in whole points, so nothing but the layout says which region wrote the file
+    content = NINJA_HEAD + "\n" + "".join(
+        f"YM 12-26;{side};1;{px};{date} {t};{i};Entry;-;o;Entry;{fee};1;Sim101;Sim;\n"
+        for i, (side, px, t) in enumerate([("Buy", 47000, "09:30:00"), ("Sell", 47010, "09:31:00")]))
+    warnings = []
+    trades, _ = parse_broker_csv(content, "auto", account_id=1, warnings=warnings)
+    assert [(t["date"], t["gross_pnl"]) for t in trades] == [("2026-11-05", 50.0)]      # 10 pts x $5
+    assert any(f"'{date} 09:30:00' is 5 November 2026" in w for w in warnings)
+
+
+def test_ninjatrader_dashed_dates_in_a_comma_file_are_never_silent():
+    content = ("Instrument,Action,Quantity,Price,Time,ID,E/X,Commission,Account\n"
+               "MES 12-26,Buy,1,7400.25,05-11-2026 09:30:00,1,Entry,$0.62,Sim101\n"
+               "MES 12-26,Sell,1,7402.25,05-11-2026 09:35:00,2,Exit,$0.62,Sim101\n")
+    warnings = []
+    trades, _ = parse_broker_csv(content, "ninjatrader", account_id=1, warnings=warnings)
+    assert [t["date"] for t in trades] == ["2026-11-05"]
+    assert any("does not prove that order" in w for w in warnings)
+
+
+@pytest.mark.parametrize("date,delimiter", [("{}112026", ";"), ("{}/11/2026", ",")])
+def test_ninjatrader_another_accounts_dates_prove_the_order(date, delimiter):
+    row = "MES 12-26;{};1;{};" + date + " 09:3{}:00;{};Entry;-;o;Entry;;1;{};Sim;\n"
+    content = (NINJA_HEAD + "\n" + row.format("Buy", 7400, "24", 0, 1, "SimA") + row.format("Sell", 7401, "24", 1, 2, "SimA")
+               + row.format("Buy", 7400, "05", 0, 3, "SimB") + row.format("Sell", 7402, "05", 1, 4, "SimB"))
+    warnings = []
+    trades, _ = parse_broker_csv(content.replace(";", delimiter), "auto", account_id=1, source_account="SimB",
+                                 warnings=warnings)
+    assert [(t["date"], t["gross_pnl"]) for t in trades] == [("2026-11-05", 10.0)]
+    assert warnings == ["Dates in this file are day-first (day/month/year) and were read that way."]
+
+
+@pytest.mark.parametrize("date", ["24.11.2026", "24112026", "24-11-2026"])
+def test_ninjatrader_unclear_quoted_price_with_a_regional_date_is_refused(date):
+    content = ("Instrument,Action,Quantity,Price,Time,ID,E/X,Commission,Account\n"
+               f'NG 01-27,Buy,1,"3,123",{date} 09:30:00,1,Entry,0 $,Sim101\n'
+               f'NG 01-27,Sell,1,"3,125",{date} 09:35:00,2,Exit,0 $,Sim101\n')
+    with pytest.raises(ValueError, match="'3,123' in this file could be a decimal or a thousands number"):
+        parse_broker_csv(content, "ninjatrader", account_id=1)
+
+
+def test_ninjatrader_shifted_or_unreadable_rows_are_refused_in_the_files_own_words():
+    content = ninja_regional("24112026")
+    with pytest.raises(ValueError, match=r"1 row\(s\) have more values than the header has columns.*\(line 2\)"):
+        parse_broker_csv(content.replace(";Entry;-;o16;Entry;", ";Entry;-;o16;Lo;2;"), "auto", account_id=1)
+    with pytest.raises(ValueError, match="line 2: quantity '1 Kontrakt' is not a number above zero"):
+        parse_broker_csv(content.replace(";Buy;1;5799,50;", ";Buy;1 Kontrakt;5799,50;"), "auto", account_id=1)
+    with pytest.raises(ValueError, match="line 2: quantity '' is not a number above zero"):
+        parse_broker_csv(content.replace(";Buy;1;5799,50;", ";Buy;;5799,50;"), "auto", account_id=1)
+    for fee in ("3,64 kr.", "3,64 €"):
+        with pytest.raises(ValueError, match=f"line 2: fee '{fee}' is not a number"):
+            parse_broker_csv(content.replace("3,64 $", fee), "auto", account_id=1)
+    with pytest.raises(ValueError, match="line 2: time '24112026 15.19.24' could not be read"):
+        parse_broker_csv(content.replace("15:19:24", "15.19.24"), "auto", account_id=1)
+
+
+def test_grouped_thousands_show_which_mark_is_the_decimal():
+    assert broker_formats._uses_decimal_comma(["1.231.400", "3,123"], us_style=False) is True
+    assert broker_formats._uses_decimal_comma(["1,231,400", "3.123"], us_style=False) is False
+
+
+def test_line_break_inside_a_quoted_cell_still_imports():
+    # reading a comma file as if it used semicolons cuts the quotes, which csv refuses
+    generic = ("date,time,symbol,side,quantity,price,commission,asset_type,note\n"
+               '2026-11-05,09:30:00,AAPL,BUY,10,190,0,STOCK,"first line\rsecond line"\n'
+               "2026-11-05,09:31:00,AAPL,SELL,10,191,0,STOCK,\n")
+    for broker in ("auto", "generic"):
+        trades, _ = parse_broker_csv(generic, broker, account_id=1)
+        assert [t["gross_pnl"] for t in trades] == [10.0]
+    lines = tradovate_day().splitlines()
+    content = "\n".join([lines[0] + ",Text"] + [line + ',"a\rb"' for line in lines[1:]]) + "\n"
+    trades, _ = parse_broker_csv(content, "auto", account_id=1)
+    assert gross_in_order(trades) == EXPECTED_GROSS
+
+
+NINJA_US = "Instrument,Action,Quantity,Price,Time,ID,E/X,Commission,Account\n"
+
+
+@pytest.mark.parametrize("head", [NINJA_US, NINJA_US.replace(",Account", "")])
+def test_ninjatrader_two_exports_joined_in_one_file(head):
+    day = lambda d: ("MES 12-26,Buy,1,7400.25,11/{0}/2026 09:30:00,1,Entry,$0.62,Sim101\n"
+                     "MES 12-26,Sell,1,7402.25,11/{0}/2026 09:35:00,2,Exit,$0.62,Sim101\n").format(d)
+    content = head + day(23) + head + day(24)
+    if "Account" not in head:
+        content = content.replace(",Sim101", "")
+    trades, _ = parse_broker_csv(content + ",Average,,7401.25,,,,,\n", "auto", account_id=1)
+    assert sorted((t["date"], t["gross_pnl"]) for t in trades) == [("2026-11-23", 10.0), ("2026-11-24", 10.0)]
+    joined = ninja_regional("23112026") + ninja_regional("24112026")
+    trades, _ = parse_broker_csv(joined, "auto", account_id=1)
+    assert {t["date"] for t in trades} == {"2026-11-23", "2026-11-24"}
+
+
+def test_ninjatrader_extra_columns_and_commas_in_names_keep_importing():
+    rows = ("MES 12-26,Buy,1,7400.25,11/24/2026 09:30:00,1,Entry,$0.62,{0}\n"
+            "MES 12-26,Sell,1,7402.25,11/24/2026 09:35:00,2,Exit,$0.62,{0}\n")
+    for head, account in ((NINJA_US, "Smith, J"), (NINJA_US.replace("Account", "Account,+/-"), "Sim101,note")):
+        trades, _ = parse_broker_csv(head + rows.format(account), "auto", account_id=1)
+        assert [t["gross_pnl"] for t in trades] == [10.0]
+    named = ninja_regional("24112026").replace("Connection;", "Connection;+/-").replace(";Sim;", ";Sim;x")
+    trades, _ = parse_broker_csv(named, "auto", account_id=1)
+    assert gross_in_order(trades) == EXPECTED_GROSS
+
+
+@pytest.mark.parametrize("fee,expected", [(",62 $", 0.62), ("0,625 $", 0.62), ("0,62 $", 0.62)])
+def test_ninjatrader_fee_below_one(fee, expected):
+    fills = [("09:30:00", "Buy", 1, "5810"), ("09:31:00", "Sell", 1, "5811")]
+    content = ninja_regional("24112026", fills=fills).replace("3,64 $", fee)
+    trades, _ = parse_broker_csv(content, "auto", account_id=1)
+    assert [e["commission"] for e in json.loads(trades[0]["executions"])] == [expected] * 2
+
+
+def test_ninjatrader_quoted_decimal_commas_with_slash_dates_read_day_first():
+    content = (NINJA_US + 'MES 12-26,Buy,1,"7400,25",05/11/2026 09:30:00,1,Entry,"0,62 $",Sim101\n'
+                          'MES 12-26,Sell,1,"7402,25",05/11/2026 09:35:00,2,Exit,"0,62 $",Sim101\n')
+    warnings = []
+    trades, _ = parse_broker_csv(content, "auto", account_id=1, warnings=warnings)
+    assert [(t["date"], t["gross_pnl"]) for t in trades] == [("2026-11-05", 10.0)]
+    assert any("does not prove that order" in w for w in warnings)
+
+
+def test_webull_row_without_a_filled_size_is_still_left_out():
+    content = ("Name,Symbol,Side,Status,Filled,Avg Price,Filled Time\n"
+               "Apple,AAPL,Buy,Filled,10,190.00,11/05/2026 09:40:00 EST\n"
+               "Apple,AAPL,Sell,Filled,10,191.00,11/05/2026 09:45:00 EST\n"
+               "Apple,AAPL,Buy,Cancelled,,190.00,\n")
+    trades, _ = parse_broker_csv(content, "webull", account_id=1)
+    assert [t["gross_pnl"] for t in trades] == [10.0]

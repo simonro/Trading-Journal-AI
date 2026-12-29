@@ -2,7 +2,7 @@
 // Settings library behaves. The api module is mocked, so no test reaches a backend.
 import { render, screen, within, fireEvent, waitFor, act } from '@testing-library/react';
 import App from './App';
-import { accountsApi, tradesApi, libraryApi, kpisApi, goalsApi, reportsApi, leaksApi, updateApi, diaryApi, edgeSyncApi, __restoreMocks } from './api';
+import { accountsApi, tradesApi, libraryApi, kpisApi, goalsApi, reportsApi, leaksApi, updateApi, diaryApi, edgeSyncApi, tagSheetApi, __restoreMocks } from './api';
 
 jest.mock('./api', () => {
   const ok = (data) => Promise.resolve({ data });
@@ -75,6 +75,16 @@ jest.mock('./api', () => {
     }),
     kpisApi: withDefault({ get: fn(() => ok({ total_net_pnl: 100, daily_pnl: [], by_strategy: [] })) }),
     importApi: withDefault({}),
+    tagSheetApi: withDefault({
+      preview: fn(() => ok({
+        rows: 3, unchanged: 1, replaced: 1, token: 'tok',
+        changes: [{ line: 2, trade_id: 101, ticker: 'TSLA', date: '2026-09-10', edits: [
+          { field: 'strategy', from: 'Test Strategy', to: 'Momentum' }, { field: 'mistake_tags', from: null, to: 'Late' }] }],
+        problems: [{ line: 4, ticker: 'META', reason: 'Trade 999 is not in this journal.', row_skipped: true }],
+        new_names: [{ field: 'strategy', names: ['Momentum'] }],
+      })),
+      apply: fn(() => ok({ updated: 1, skipped: 1, backup: 'tag-backups/x.db' })),
+    }),
     diaryApi: withDefault({ list: fn(() => ok([])), deleteByDate: fn(() => ok({ ok: true })) }),
     chartApi: withDefault({ get: fn(() => ok({ bars: [], warning: 'No chart data in tests' })) }),
     insightsApi: withDefault({}),
@@ -262,6 +272,44 @@ test('Trade View row gear moves a trade to another account and deletes one, with
   await waitFor(() => expect(tradesApi.delete).toHaveBeenCalledWith(101));
   // None of this opened the trade.
   expect(screen.queryByRole('tablist', { name: 'Trade review sections' })).not.toBeInTheDocument();
+});
+
+test('Tag in bulk previews a filled-in sheet, saves only on Update, then refreshes the trades', async () => {
+  await renderApp();
+  fireEvent.click(within(nav()).getByRole('button', { name: 'Trade View' }));
+  await screen.findByRole('button', { name: /^Actions for TSLA/ });
+  fireEvent.click(screen.getByRole('button', { name: 'Tag in bulk' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Tag in bulk' });
+  const file = new File(['trade_id'], 'mine.csv', { type: 'text/csv' });
+  fireEvent.change(within(dialog).getByLabelText('Filled-in sheet'), { target: { files: [file] } });
+
+  expect(await within(dialog).findByText(/^1 trade will change\. 1 trade stays the same\. 1 row will be skipped\.$/)).toBeVisible();
+  expect(within(dialog).getByText(/Trade 999 is not in this journal/)).toBeVisible();
+  expect(within(dialog).getByText('Test Strategy')).toBeVisible();   // the name being replaced
+  expect(tagSheetApi.apply).not.toHaveBeenCalled();
+
+  const listCalls = tradesApi.list.mock.calls.length;
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Update 1 trade' }));
+  expect(await within(dialog).findByText('Updated 1 trade.')).toBeVisible();
+  expect(tagSheetApi.apply).toHaveBeenCalledWith(file, 'tok');
+  await waitFor(() => expect(tradesApi.list.mock.calls.length).toBeGreaterThan(listCalls));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
+
+test('Tag in bulk offers a new preview when the journal changed', async () => {
+  await renderApp();
+  fireEvent.click(within(nav()).getByRole('button', { name: 'Trade View' }));
+  await screen.findByRole('button', { name: /^Actions for TSLA/ });
+  fireEvent.click(screen.getByRole('button', { name: 'Tag in bulk' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Tag in bulk' });
+  fireEvent.change(within(dialog).getByLabelText('Filled-in sheet'), { target: { files: [new File(['x'], 'mine.csv')] } });
+  tagSheetApi.apply.mockRejectedValueOnce({ response: { status: 409, data: { detail: 'The journal changed since the preview.' } } });
+  fireEvent.click(await within(dialog).findByRole('button', { name: 'Update 1 trade' }));
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent('The journal changed since the preview.');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Preview again' }));
+  expect(await within(dialog).findByRole('button', { name: 'Update 1 trade' })).toBeEnabled();
+  expect(tagSheetApi.preview).toHaveBeenCalledTimes(2);
 });
 
 test('a refused move shows the reason and keeps the dialog open', async () => {
