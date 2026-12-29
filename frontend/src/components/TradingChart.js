@@ -84,6 +84,18 @@ const TIMEFRAMES = [
   { id: '1Day', label: 'Daily' },
   { id: '1Week', label: 'Weekly' },
 ];
+const TIMEFRAME_IDS = new Set(TIMEFRAMES.map(t => t.id));
+export const TIMEFRAME_STORAGE_KEY = 'journal-chart-timeframe';
+// Restore the last chosen chart timeframe, falling back safely if storage is missing,
+// corrupt, or blocked (e.g. private browsing).
+function loadSavedTimeframe(fallback) {
+  try {
+    const saved = localStorage.getItem(TIMEFRAME_STORAGE_KEY);
+    return saved && TIMEFRAME_IDS.has(saved) ? saved : fallback;
+  } catch {
+    return fallback;
+  }
+}
 const TF_MINUTES = { '1Min': 1, '3Min': 3, '5Min': 5, '10Min': 10, '15Min': 15, '30Min': 30, '1Hour': 60 };
 const WIDE_RANGE_TFS = new Set(['1Day', '1Week']);
 // How many calendar days of backward history each timeframe will load before
@@ -176,9 +188,13 @@ export default function TradingChart({
 }) {
   const containerRef = useRef(null);
   const chartRef = useRef(null);
-  const [timeframe, setTimeframe] = useState(defaultTimeframe);
+  const [timeframe, setTimeframe] = useState(() => loadSavedTimeframe(defaultTimeframe));
   const [bars, setBars] = useState([]);
-  const [daysBack, setDaysBack] = useState(() => INITIAL_DAYS_BACK[defaultTimeframe] || 1);
+  const [daysBack, setDaysBack] = useState(() => INITIAL_DAYS_BACK[timeframe] || 1);
+  const selectTimeframe = (id) => {
+    setTimeframe(id);
+    try { localStorage.setItem(TIMEFRAME_STORAGE_KEY, id); } catch { /* private window */ }
+  };
   const [warning, setWarning] = useState(null);
   const [loading, setLoading] = useState(true);
   const isWide = WIDE_RANGE_TFS.has(timeframe);
@@ -666,7 +682,7 @@ export default function TradingChart({
               key={tf.id}
               className="seg-btn"
               aria-pressed={timeframe === tf.id}
-              onClick={() => setTimeframe(tf.id)}
+              onClick={() => selectTimeframe(tf.id)}
             >
               {tf.label}
             </button>
