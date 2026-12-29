@@ -3,11 +3,12 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Cell, ReferenceLine, AreaChart, Area,
 } from 'recharts';
-import { reportsApi, edgeReportApi } from '../api';
+import { reportsApi, edgeReportApi, leaksApi } from '../api';
 import DateRangePicker from './DateRangePicker';
 import { RMultipleDist, EmotionTable, MistakeFreq, HoldTime } from './Edge';
 import { PageHeader, PanelHead } from './ui';
 import { Measures, Seg } from '../v3/parts';
+import Leaks from './Leaks';
 
 const fmt$ = (v) =>
   `${v < 0 ? '-' : ''}$${Math.abs(Number(v || 0)).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
@@ -21,6 +22,7 @@ export const THIN_SAMPLE = 10;
 
 const TABS = [
   { id: 'overview', label: 'Overview' },
+  { id: 'leaks', label: 'Leaks' },
   { id: 'setups', label: 'Setups & Strategy' },
   { id: 'sources-tags', label: 'Sources & Tags' },
   { id: 'timing', label: 'Timing' },
@@ -145,7 +147,7 @@ function BucketBars({ rows, height = 240 }) {
             if (!active || !payload?.length) return null;
             const d = payload[0].payload;
             return (
-              <div className="card" style={{ padding: '8px 12px', fontSize: 13 }}>
+              <div className="card chart-tip" style={{ padding: '8px 12px', fontSize: 13 }}>
                 <div style={{ fontWeight: 600, marginBottom: 4 }}>{label}</div>
                 <div className={`num ${tone(d.pnl)}`} style={{ fontWeight: 600 }}>
                   {signed$(d.pnl)}
@@ -187,7 +189,7 @@ function EquityCurve({ curve }) {
             if (!active || !payload?.length) return null;
             const d = payload[0].payload;
             return (
-              <div className="card" style={{ padding: '8px 12px', fontSize: 13 }}>
+              <div className="card chart-tip" style={{ padding: '8px 12px', fontSize: 13 }}>
                 <div style={{ fontWeight: 600, marginBottom: 4 }}>{label}</div>
                 <div>Equity: <b className="num">{fmt$(d.cumulative)}</b></div>
                 <div className={`num ${tone(d.pnl)}`}>
@@ -228,7 +230,7 @@ function DrawdownCurve({ curve }) {
           content={({ active, payload, label }) => {
             if (!active || !payload?.length) return null;
             return (
-              <div className="card" style={{ padding: '8px 12px', fontSize: 13 }}>
+              <div className="card chart-tip" style={{ padding: '8px 12px', fontSize: 13 }}>
                 <div style={{ fontWeight: 600, marginBottom: 4 }}>{label}</div>
                 <div className="num neg">{fmt$(payload[0].value)} off peak</div>
               </div>
@@ -242,17 +244,20 @@ function DrawdownCurve({ curve }) {
   );
 }
 
-export default function Reports({ accountId }) {
+// `initial` restores the tab and range when Back from a trade returns here.
+export default function Reports({ accountId, onOpenDetail, initial }) {
   // one view mode for the whole page: you are either scanning or reading numbers
   const [view, setView] = useState('bars');
-  const [tab, setTab] = useState('overview');
+  const [tab, setTab] = useState(initial?.tab || 'overview');
   const [data, setData] = useState(null);
   const [edge, setEdge] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
+  const [dateFrom, setDateFrom] = useState(initial?.dateFrom || '');
+  const [dateTo, setDateTo] = useState(initial?.dateTo || '');
+  const [leaks, setLeaks] = useState(null);
 
   useEffect(() => {
+    let live = true;
     setLoading(true);
     const params = {};
     if (accountId != null) params.account_id = accountId;
@@ -262,11 +267,29 @@ export default function Reports({ accountId }) {
       reportsApi.get(params).then(r => r.data).catch(() => null),
       edgeReportApi.get(params).then(r => r.data).catch(() => null),
     ]).then(([rep, edg]) => {
+      if (!live) return;  // the user picked another account or range meanwhile
       setData(rep && rep.has_data ? rep : null);
       setEdge(edg);
       setLoading(false);
     });
+    return () => { live = false; };
   }, [accountId, dateFrom, dateTo]);
+
+  // Leaks load only when their tab is open, and again whenever the filters change.
+  const leakParams = {};
+  if (accountId != null) leakParams.account_id = accountId;
+  if (dateFrom) leakParams.date_from = dateFrom;
+  if (dateTo) leakParams.date_to = dateTo;
+  useEffect(() => { setLeaks(null); }, [accountId, dateFrom, dateTo]);
+  useEffect(() => {
+    if (tab !== 'leaks' || leaks) return undefined;
+    let live = true;
+    leaksApi.get(leakParams)
+      .then(r => { if (live) setLeaks(r.data); })
+      .catch(() => { if (live) setLeaks({ has_data: false, failed: true }); });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, leaks, accountId, dateFrom, dateTo]);
 
   const s = data?.summary;
   const gap = { display: 'flex', flexDirection: 'column', gap: 20 };
@@ -365,6 +388,42 @@ export default function Reports({ accountId }) {
             </>
           )}
 
+          {tab === 'leaks' && (
+            !leaks ? (
+              <div style={gap}>{[1, 2].map(i => <div key={i} className="skeleton" style={{ height: 180 }} />)}</div>
+            ) : leaks.failed ? (
+              <div className="notice neg" role="alert">The leaks could not be loaded. Check that the backend is running, then reopen this tab.</div>
+            ) : (
+              <Leaks
+                data={leaks}
+                params={leakParams}
+                onOpenDetail={(t, list) => onOpenDetail && onOpenDetail(t, list, 'Stats',
+                  { page: 'reports', state: { tab: 'leaks', dateFrom, dateTo } })}
+              >
+                <section className="lk-group">
+                  <div className="lk-group-head">
+                    <h2 className="v3-h">Trade management</h2>
+                    <p className="v3-h-sub">Outcomes, not entry decisions, so they are never ranked as a leak. Short holds include every stop that did its job; Exit Lab shows what other exits would have made.</p>
+                  </div>
+                  <Breakdown view={view} rows={leaks.management?.by_hold_time} labelHead="Hold" />
+                  <div className="lk-group-head">
+                    <h2 className="v3-h">Scaled out vs all-or-nothing</h2>
+                  </div>
+                  <Breakdown view={view} rows={leaks.management?.by_management} labelHead="Management" height={200} />
+                  {leaks.management?.by_mistake?.length > 0 && (
+                    <>
+                      <div className="lk-group-head">
+                        <h2 className="v3-h">Mistake tags</h2>
+                        <p className="v3-h-sub">Logged after the trade and mostly about what happened in it, so they are shown here and never ranked as a leak.</p>
+                      </div>
+                      <Breakdown view={view} rows={leaks.management.by_mistake} labelHead="Mistake" height={200} />
+                    </>
+                  )}
+                </section>
+              </Leaks>
+            )
+          )}
+
           {tab === 'setups' && (
             <>
               <Section title="By Setup" hint="Playbook setups you tagged on your trades.">
@@ -380,8 +439,8 @@ export default function Reports({ accountId }) {
                 <Section title="By Instrument">
                   <Breakdown view={view} rows={data.by_instrument} labelHead="Type" sortByPnl />
                 </Section>
-                <Section title="Long vs Short">
-                  <Breakdown view={view} rows={data.by_side} labelHead="Side" sortByPnl />
+                <Section title="Bullish vs Bearish">
+                  <Breakdown view={view} rows={data.by_side} labelHead="Direction" sortByPnl />
                 </Section>
               </div>
             </>

@@ -1,5 +1,8 @@
 import re
 import json
+from collections import Counter
+
+import broker_formats
 import csv
 import io
 from datetime import datetime
@@ -17,8 +20,23 @@ MONTH_MAP = {
 
 # Futures multipliers ($ per point)
 FUTURES_MULTIPLIERS = {
+    # Equity index
     '/ES': 50, '/MES': 5, '/NQ': 20, '/MNQ': 2,
-    '/YM': 5, '/MYM': 0.5, '/RTY': 50, '/M2K': 5,
+    '/YM': 5, '/MYM': 0.5, '/RTY': 50, '/M2K': 5, '/EMD': 100,
+    # Energy
+    '/CL': 1000, '/MCL': 100, '/QM': 500, '/NG': 10000, '/QG': 2500,
+    '/RB': 42000, '/HO': 42000,
+    # Metals
+    '/GC': 100, '/MGC': 10, '/SI': 5000, '/SIL': 1000, '/HG': 25000, '/PL': 50,
+    # Rates
+    '/ZB': 1000, '/UB': 1000, '/ZN': 1000, '/ZF': 1000, '/ZT': 2000,
+    # Currencies
+    '/6E': 125000, '/M6E': 12500, '/6J': 12500000, '/6B': 62500, '/6A': 100000,
+    '/6C': 100000,
+    # Grains
+    '/ZC': 50, '/ZS': 50, '/ZW': 50,
+    # Crypto
+    '/BTC': 5, '/MBT': 0.1, '/ETH': 50, '/MET': 0.1,
 }
 
 
@@ -71,13 +89,20 @@ def _to_exchange_time(date_str: str, time_str: str, from_tz: str = IMPORT_LOCAL_
     return eastern.strftime('%Y-%m-%d'), eastern.strftime('%H:%M:%S')
 
 
+def _strike_label(strike) -> str:
+    return str(int(strike)) if strike and float(strike) == int(float(strike)) else str(strike or 0)
+
+
 def trade_group_key(date_str: str, ticker: str, instrument_type: str, seq: int,
                     option_expiry: str | None = None, option_strike: float | None = None,
-                    option_type: str | None = None) -> str:
-    """Build trade group key. Options include contract details to avoid collisions."""
+                    option_type: str | None = None, option_strike2: float | None = None) -> str:
+    """Build trade group key. Options include contract details to avoid collisions.
+    A vertical carries both strikes ('635-630'), so two verticals sharing one strike never collide."""
     base = f"{date_str}_{ticker}_{instrument_type}"
     if instrument_type == 'OPTION' and option_expiry:
-        strike = int(option_strike) if option_strike and float(option_strike) == int(float(option_strike)) else (option_strike or 0)
+        strike = _strike_label(option_strike)
+        if option_strike2:
+            strike += f"-{_strike_label(option_strike2)}"
         base += f"_{option_expiry}_{strike}_{option_type or ''}"
     return f"{base}_{seq}"
 
@@ -91,16 +116,17 @@ def parse_option_description(description: str) -> dict | None:
     """
     DATE_PART = (r'.*?(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+(\d{2})')
 
-    # Vertical spread: ticker follows "VERTICAL", strike is "400/405"
+    # Vertical spread: ticker follows "VERTICAL", strikes are "400/405" (first listed, second listed).
+    # Booked as one fill at the net price; option_strike2 keeps verticals that share a strike apart.
     vertical = re.compile(
-        r'^(BOT|SOLD)\s+[+-]?(\d+)\s+VERTICAL\s+([A-Z]+)\s+100'
+        r'^(BOT|SOLD)\s+[+-]?(\d+)\s+VERTICAL\s+([A-Z][A-Z0-9.]*)\s+\d+'
         + DATE_PART +
         r'\s+([\d.]+)/([\d.]+)\s+(CALL|PUT)\s+@([\d.]+)',
         re.IGNORECASE
     )
     m = vertical.match(description.strip())
     if m:
-        action, qty, ticker, day, month_str, year_2d, lower_strike, upper_strike, opt_type, price = m.groups()
+        action, qty, ticker, day, month_str, year_2d, first_strike, second_strike, opt_type, price = m.groups()
         year = 2000 + int(year_2d)
         month = MONTH_MAP[month_str.upper()]
         expiry = f"{year:04d}-{month:02d}-{int(day):02d}"
@@ -111,7 +137,8 @@ def parse_option_description(description: str) -> dict | None:
             'price': float(price),
             'instrument_type': 'OPTION',
             'option_expiry': expiry,
-            'option_strike': float(lower_strike),
+            'option_strike': float(first_strike),
+            'option_strike2': float(second_strike),
             'option_type': opt_type.upper(),
         }
 
@@ -352,15 +379,37 @@ def parse_trade_history_section(rows: list[list[str]], import_tz: str = IMPORT_L
     header = [h.strip().upper() for h in rows[header_idx]]
     col = {h: i for i, h in enumerate(header)}
 
+    # Multi-leg orders print the first leg with the exec time and the spread type, then one
+    # row per further leg with both left blank. A VERTICAL is skipped whole: Cash Balance
+    # already books it as one fill at the net price, and adding its legs counted the short
+    # leg on top of the net and lost the long leg, overstating the day's P&L.
+    # Other multi-leg types (CALENDAR, DIAGONAL, CUSTOM) never parse in Cash Balance, so
+    # every leg is taken from here, the blank rows inheriting the first leg's time.
+    spread_idx = col.get('SPREAD', 2)
+    net_idx = col.get('NET PRICE', 11)
+    parent = None  # (spread type, date, time) of the last row that carried an exec time
+
     executions = []
     for row in rows[header_idx + 1:]:
         if len(row) < 7:
+            parent = None
             continue
 
         exec_time_str = row[col.get('EXEC TIME', 1)].strip() if col.get('EXEC TIME', 1) < len(row) else ''
-        if not exec_time_str or ' ' not in exec_time_str:
+        spread = row[spread_idx].strip().upper() if spread_idx < len(row) else ''
+        first_leg = False
+        if exec_time_str and ' ' in exec_time_str:
+            date_part, time_part = exec_time_str.split(' ', 1)
+            parent = (spread, date_part, time_part)
+            first_leg = True
+        elif not exec_time_str and not spread and parent and parent[0] not in ('', 'STOCK', 'SINGLE', 'FUTURE'):
+            spread, date_part, time_part = parent
+        else:
+            parent = None
             continue
-        date_part, time_part = exec_time_str.split(' ', 1)
+        if spread == 'VERTICAL':
+            continue
+        multileg = spread not in ('', 'STOCK', 'SINGLE', 'FUTURE')
 
         side_str = row[col.get('SIDE', 3)].strip().upper() if col.get('SIDE', 3) < len(row) else ''
         if side_str not in ('BUY', 'SELL'):
@@ -422,7 +471,7 @@ def parse_trade_history_section(rows: list[list[str]], import_tz: str = IMPORT_L
         if action == 'BOT':
             amount = -amount
 
-        executions.append({
+        ex = {
             'action': action,
             'qty': qty,
             'ticker': symbol,
@@ -436,7 +485,17 @@ def parse_trade_history_section(rows: list[list[str]], import_tz: str = IMPORT_L
             'time': time_part,
             'amount': round(amount, 2),
             'commission': 0.0,
-        })
+        }
+        if multileg:
+            # Cash Balance never books these legs, so they skip the cross-section dedup;
+            # the first leg carries the order's net price so its fees can be matched to it.
+            ex['_multileg'] = True
+            if first_leg:
+                try:
+                    ex['_net_price'] = abs(float(row[net_idx].strip()))
+                except (ValueError, IndexError):
+                    pass
+        executions.append(ex)
 
     return executions
 
@@ -462,7 +521,8 @@ def aggregate_executions(fills: list[dict]) -> dict:
     # Detect open positions: shares bought != shares sold means no realized P&L yet
     qty_bot = sum(f['qty'] for f in fills if f['action'] == 'BOT')
     qty_sold = sum(f['qty'] for f in fills if f['action'] != 'BOT')
-    is_open = qty_bot != qty_sold
+    # Same tolerance as grouping: 0.1 + 0.2 shares bought and 0.3 sold is a closed trade.
+    is_open = not _is_flat(qty_bot - qty_sold)
 
     if is_open:
         # Open trade: no realized gain/loss, commissions are the only real cost
@@ -484,6 +544,9 @@ def aggregate_executions(fills: list[dict]) -> dict:
             'price': f.get('price', 0.0),
             'commission': f.get('commission', 0.0),
         })
+        if f.get('split_qty') is not None:
+            execs[-1]['split_qty'] = f['split_qty']
+            execs[-1]['split_part'] = f['split_part']
 
     return {
         'side': side,
@@ -552,7 +615,7 @@ def parse_cash_balance_section(rows: list[list[str]], date_filter: str | None = 
         # Total commission = misc fees + commissions & fees
         total_commission = abs(misc_fees) + abs(commission)
 
-        parsed = parse_cash_description(desc)
+        parsed = parse_cash_description(desc) or parse_multileg_fee(desc)
         if not parsed:
             continue
 
@@ -567,6 +630,26 @@ def parse_cash_balance_section(rows: list[list[str]], date_filter: str | None = 
         executions.append(parsed)
 
     return executions
+
+
+MULTILEG_TYPES = ('IRON CONDOR', 'IRON BUTTERFLY', 'VERT ROLL', 'DIAG ROLL', 'CAL ROLL', 'CALENDAR',
+                  'DIAGONAL', 'CUSTOM', 'STRADDLE', 'STRANGLE', 'BUTTERFLY', 'CONDOR', 'COMBO',
+                  'COLLAR', 'COVERED', 'BACKRATIO')
+
+
+def parse_multileg_fee(description: str) -> dict | None:
+    """A Cash Balance line for a multi-leg order other than a VERTICAL:
+    'BOT +2 CALENDAR AAPL 100 (Weeklys) 13 MAR 26/27 FEB 26 230 PUT @3.25 CBOE'.
+    Its legs are booked from Trade History; this line only carries the fees, returned as a
+    '_fee_only' record matched to the order's first leg by date, ticker, quantity and net price."""
+    kinds = '|'.join(t.replace(' ', r'\s+') for t in MULTILEG_TYPES)
+    m = re.match(
+        r'^(BOT|SOLD)\s+[+-]?(\d+)\s+(?:-?\d+(?:/-?\d+)+\s+)?(?:' + kinds + r')\s+([A-Z][A-Z0-9.]*)\s.*@([\d.]+)',
+        description.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    _action, qty, ticker, price = m.groups()
+    return {'_fee_only': True, 'qty': int(qty), 'ticker': ticker.upper(), 'price': float(price)}
 
 
 def parse_futures_section_rows(rows: list[list[str]], import_tz: str = IMPORT_LOCAL_TZ) -> list[dict]:
@@ -632,27 +715,69 @@ def parse_futures_section_rows(rows: list[list[str]], import_tz: str = IMPORT_LO
     return executions
 
 
+def _fmt_strike(strike) -> str:
+    try:
+        return f"{float(strike):g}"
+    except (TypeError, ValueError):
+        return ''
+
+
+def _contract_id(instr, expiry, strike, opt_type, strike2=None) -> str:
+    """Instrument identity for fingerprints: two option contracts (or two verticals) on one
+    ticker with the same time, size and price are different fills."""
+    if (instr or 'STOCK') != 'OPTION':
+        return instr or 'STOCK'
+    second = f"/{_fmt_strike(strike2)}" if strike2 not in (None, '') else ''
+    return f"OPTION:{expiry or ''}:{_fmt_strike(strike)}{second}:{(opt_type or '').upper()}"
+
+
+def _vertical_second_strike(trade_group: str):
+    """A stored vertical keeps its second strike only in its name ('..._635-630_PUT_1')."""
+    if not _is_vertical_group(trade_group or ''):
+        return None
+    strikes = trade_group.split('_')[-3]
+    lead = '-' if strikes.startswith('-') else ''
+    first, _, rest = strikes.lstrip('-').partition('-')
+    return rest or None
+
+
 def execution_fingerprint(exec_dict: dict) -> str:
     """Create a unique key for duplicate detection. Uses iso_date so it matches stored executions."""
     date = exec_dict.get('iso_date') or exec_dict.get('date', '')
-    return f"{date}|{exec_dict.get('time','')}|{exec_dict.get('ticker','')}|{exec_dict.get('action','')}|{exec_dict.get('qty','')}|{exec_dict.get('price','')}"
+    contract = _contract_id(exec_dict.get('instrument_type'), exec_dict.get('option_expiry'),
+                            exec_dict.get('option_strike'), exec_dict.get('option_type'),
+                            exec_dict.get('option_strike2'))
+    return (f"{date}|{exec_dict.get('time','')}|{exec_dict.get('ticker','')}|{contract}"
+            f"|{exec_dict.get('action','')}|{exec_dict.get('qty','')}|{exec_dict.get('price','')}")
 
 
-def get_existing_fingerprints(conn, account_id: int) -> set[str]:
-    """Load all existing execution fingerprints for an account.
+def get_existing_fingerprints(conn, account_id: int) -> Counter:
+    """Count the stored execution fingerprints of an account.
     Reads ticker from the trade row (not stored in executions JSON) to match execution_fingerprint format.
+    A count, not a set: a 1-lot futures trader can have two identical fills, and one stored
+    copy must not hide the second copy of a new file.
     """
     cursor = conn.execute(
-        "SELECT ticker, executions FROM trades WHERE account_id = ?", (account_id,)
+        """SELECT ticker, executions, instrument_type, option_expiry, option_strike, option_type,
+                  trade_group
+           FROM trades WHERE account_id = ?""", (account_id,)
     )
-    fingerprints = set()
+    fingerprints = Counter()
     for row in cursor:
         ticker = row[0] or ''
+        contract = _contract_id(row[2], row[3], row[4], row[5], _vertical_second_strike(row[6]))
         try:
             execs = json.loads(row[1] or '[]')
             for e in execs:
-                fp = f"{e.get('date','')}|{e.get('time','')}|{ticker}|{e.get('action','')}|{e.get('qty','')}|{e.get('price','')}"
-                fingerprints.add(fp)
+                qty = e.get('qty', '')
+                if e.get('split_qty') is not None:
+                    # A fill split at a reversal is one fill in the statement: count it once,
+                    # at its original size.
+                    if e.get('split_part') != 1:
+                        continue
+                    qty = e['split_qty']
+                fp = f"{e.get('date','')}|{e.get('time','')}|{ticker}|{contract}|{e.get('action','')}|{qty}|{e.get('price','')}"
+                fingerprints[fp] += 1
         except Exception:
             pass
     return fingerprints
@@ -690,7 +815,8 @@ def group_executions_by_position(executions: list[dict]) -> tuple[dict, dict]:
     for ex in executions_sorted:
         if ex['instrument_type'] == 'OPTION':
             k = (ex['ticker'], ex['instrument_type'],
-                 ex.get('option_expiry', ''), ex.get('option_strike', ''), ex.get('option_type', ''))
+                 ex.get('option_expiry', ''), ex.get('option_strike', ''), ex.get('option_type', ''),
+                 ex.get('option_strike2') or '')
         else:
             k = (ex['ticker'], ex['instrument_type'])
         by_ticker.setdefault(k, []).append(ex)
@@ -706,7 +832,7 @@ def group_executions_by_position(executions: list[dict]) -> tuple[dict, dict]:
         seq = 0
         current_fills: list[dict] = []
 
-        for fill in fills:
+        for fill in _split_at_reversals(fills):
             if _is_flat(position):
                 seq += 1
                 current_fills = []
@@ -725,7 +851,8 @@ def group_executions_by_position(executions: list[dict]) -> tuple[dict, dict]:
                 key = trade_group_key(close_date, ticker, instr, seq,
                                       current_fills[0].get('option_expiry'),
                                       current_fills[0].get('option_strike'),
-                                      current_fills[0].get('option_type'))
+                                      current_fills[0].get('option_type'),
+                                      current_fills[0].get('option_strike2'))
                 groups[key] = list(current_fills)
                 group_meta[key] = _make_group_meta(close_date, ticker, instr, current_fills)
 
@@ -735,11 +862,78 @@ def group_executions_by_position(executions: list[dict]) -> tuple[dict, dict]:
             key = trade_group_key(last_date, ticker, instr, seq,
                                   current_fills[0].get('option_expiry'),
                                   current_fills[0].get('option_strike'),
-                                  current_fills[0].get('option_type'))
+                                  current_fills[0].get('option_type'),
+                                  current_fills[0].get('option_strike2'))
             groups[key] = list(current_fills)
             group_meta[key] = _make_group_meta(last_date, ticker, instr, current_fills)
 
     return groups, group_meta
+
+
+def _split_at_reversals(fills: list[dict]) -> list[dict]:
+    """One fill that flips the position (long 100, sell 200) closes one trade and opens the
+    next. Split it at zero so each trade gets its own share of the size, amount and fee. The
+    parts remember the original size (split_qty) so a re-import still sees one known fill."""
+    out = []
+    position = 0
+    for fill in _rejoin_split_parts(fills):
+        qty = fill['qty']
+        signed = qty if fill['action'] == 'BOT' else -qty
+        new = position + signed
+        if (not _is_flat(position) and not _is_flat(new) and (position > 0) != (new > 0)
+                and fill.get('split_qty') is None):
+            close_qty = abs(position)
+            for part_no, part_qty in ((1, close_qty), (2, qty - close_qty)):
+                share = part_qty / qty
+                part = dict(fill)
+                part['qty'] = int(part_qty) if float(part_qty).is_integer() else round(part_qty, 6)
+                part['amount'] = round(fill.get('amount', 0.0) * share, 2)
+                part['commission'] = round(fill.get('commission', 0.0) * share, 4)
+                part['split_qty'] = qty
+                part['split_part'] = part_no
+                out.append(part)
+        else:
+            out.append(fill)
+        position = new
+    return out
+
+
+def _rejoin_split_parts(fills: list[dict]) -> list[dict]:
+    """Put a stored reversal split back together when both halves are here, so the split is
+    worked out again against every fill (an earlier fill imported later moves the zero point).
+    A half whose partner is not part of this regroup stays as it is."""
+    def ident(f):
+        return (f.get('iso_date') or f.get('date'), f.get('time'), f.get('action'), f.get('price'), f.get('split_qty'))
+
+    # First halves and second halves of the same statement line, in the order they occur:
+    # the n-th first half pairs with the n-th second half, so two identical reversals in the
+    # same second each keep their own pair.
+    firsts: dict[tuple, list] = {}
+    seconds: dict[tuple, list] = {}
+    for i, f in enumerate(fills):
+        if f.get('split_qty') is not None:
+            (firsts if f.get('split_part') == 1 else seconds).setdefault(ident(f), []).append(i)
+    partner: dict[int, int] = {}
+    for key, ones in firsts.items():
+        for a, b in zip(ones, seconds.get(key, [])):
+            partner[a] = b
+    folded = set(partner.values())
+    out = []
+    for i, f in enumerate(fills):
+        if i in folded:
+            continue  # merged into its first half
+        if i not in partner:
+            out.append(f)
+            continue
+        pair = (f, fills[partner[i]])
+        whole = {k: v for k, v in f.items() if k not in ('split_qty', 'split_part', '_old_group')}
+        whole['qty'] = f['split_qty']
+        whole['amount'] = round(sum(h.get('amount', 0.0) for h in pair), 2)
+        whole['commission'] = round(sum(h.get('commission', 0.0) for h in pair), 4)
+        # both stored trades the halves came from are replaced by this regroup
+        whole['_old_groups'] = sorted({h.get('_old_group') for h in pair if h.get('_old_group')})
+        out.append(whole)
+    return out
 
 
 def _is_flat(position) -> bool:
@@ -780,7 +974,7 @@ def load_open_positions_from_db(conn, account_id: int) -> list[dict]:
         execs = json.loads(d['executions'] or '[]')
         qty_bot = sum(e.get('qty', 0) for e in execs if e.get('action') == 'BOT')
         qty_sold = sum(e.get('qty', 0) for e in execs if e.get('action') == 'SOLD')
-        if qty_bot != qty_sold:
+        if not _is_flat(qty_bot - qty_sold):
             d['parsed_execs'] = execs
             open_trades.append(d)
     return open_trades
@@ -809,6 +1003,8 @@ def _rebuild_fill_from_db_exec(e: dict, trade_meta: dict) -> dict:
         'time': e.get('time', ''),
         'amount': round(amount, 2),
         'commission': e.get('commission', 0.0),
+        **({'split_qty': e['split_qty'], 'split_part': e.get('split_part')}
+           if e.get('split_qty') is not None else {}),
     }
 
 
@@ -847,32 +1043,49 @@ def overlapping_db_fills(conn, account_id: int, new_execs: list[dict]) -> tuple[
     for ex in new_execs:
         instr = ex.get('instrument_type', 'STOCK')
         if instr == 'OPTION':
-            continue
-        days.setdefault((ex['ticker'], instr), set()).add(ex.get('iso_date') or normalize_date(ex['date']))
+            # Single-leg contracts only: a stored vertical keeps no second strike to rebuild from.
+            if ex.get('option_strike2'):
+                continue
+            key = (ex['ticker'], instr, ex.get('option_expiry'), ex.get('option_strike'), ex.get('option_type'))
+        else:
+            key = (ex['ticker'], instr, None, None, None)
+        days.setdefault(key, set()).add(ex.get('iso_date') or normalize_date(ex['date']))
 
     fills: list[dict] = []
     old_groups: set[str] = set()
-    for (ticker, instr), dates in days.items():
-        mult = _point_value(ticker, instr)
+    for (ticker, instr, expiry, strike, opt_type), dates in days.items():
+        # Option fills come back from the DB already at 100 per contract.
+        mult = 1 if instr == 'OPTION' else _point_value(ticker, instr)
         if mult is None:
             continue
         rows = conn.execute(
-            """SELECT trade_group, ticker, instrument_type, option_expiry, option_strike, option_type, executions
+            """SELECT trade_group, ticker, instrument_type, option_expiry, option_strike, option_type,
+                      executions, gross_pnl
                FROM trades WHERE account_id = ? AND ticker = ? AND instrument_type = ?
                AND COALESCE(source, 'imported') = 'imported'""",
             (account_id, ticker, instr),
         ).fetchall()
         for row in rows:
             meta = dict(row)
+            if instr == 'OPTION':
+                if (meta['option_expiry'] != expiry or meta['option_type'] != opt_type
+                        or meta['option_strike'] is None or strike is None
+                        or abs(float(meta['option_strike']) - float(strike)) > 1e-9):
+                    continue
+                if _is_vertical_group(meta['trade_group']):
+                    continue
             execs = json.loads(meta['executions'] or '[]')
             bot = sum(e.get('qty', 0) for e in execs if e.get('action') == 'BOT')
             sold = sum(e.get('qty', 0) for e in execs if e.get('action') == 'SOLD')
-            if not ({e.get('date', '') for e in execs} & dates) and bot == sold:
+            if not ({e.get('date', '') for e in execs} & dates) and _is_flat(bot - sold):
                 continue
+            # The point value the trade was booked with (a generic-template multiplier
+            # column, or a statement priced in other units) beats the table's.
+            row_mult = _stored_point_value(execs, meta.get('gross_pnl')) if instr == 'FUTURE' else None
             old_groups.add(meta['trade_group'])
             for e in execs:
                 f = _rebuild_fill_from_db_exec(e, meta)
-                f['amount'] = round(f['amount'] * mult, 2)
+                f['amount'] = round(f['amount'] * (row_mult or mult), 2)
                 # keys carry the date the way this broker's parser wrote it
                 slashed = '/' in meta['trade_group'].split('_')[0]
                 f['date'] = _raw_date(f['iso_date']) if slashed else f['iso_date']
@@ -881,9 +1094,31 @@ def overlapping_db_fills(conn, account_id: int, new_execs: list[dict]) -> tuple[
     return fills, old_groups
 
 
+def _stored_point_value(execs: list[dict], gross_pnl) -> float | None:
+    """Point value implied by a closed stored trade: its gross P&L over its price moves."""
+    if not gross_pnl:
+        return None
+    moves = sum(e.get('price', 0) * e.get('qty', 0) * (1 if e.get('action') != 'BOT' else -1) for e in execs)
+    if abs(moves) < 1e-9:
+        return None
+    implied = gross_pnl / moves
+    return implied if implied > 0 else None
+
+
+def _is_vertical_group(trade_group: str) -> bool:
+    """A vertical's key carries both strikes ('..._635-630_PUT_1')."""
+    parts = trade_group.split('_')
+    return len(parts) >= 3 and '-' in parts[-3].lstrip('-')
+
+
 def _cross_section_key(ex: dict) -> str:
     """Fingerprint for deduplicating across CSV sections (no time field — formats differ)."""
-    return f"{ex.get('iso_date','')}|{ex.get('ticker','')}|{ex.get('action','')}|{ex.get('qty','')}|{ex.get('price','')}"
+    return f"{ex.get('iso_date','')}|{ex.get('ticker','')}|{_exec_contract(ex)}|{ex.get('action','')}|{ex.get('qty','')}|{ex.get('price','')}"
+
+
+def _exec_contract(ex: dict) -> str:
+    return _contract_id(ex.get('instrument_type'), ex.get('option_expiry'), ex.get('option_strike'),
+                        ex.get('option_type'), ex.get('option_strike2'))
 
 
 def parse_thinkorswim_csv(content: str, account_id: int, conn=None, import_tz: str = IMPORT_LOCAL_TZ) -> tuple[list[dict], int]:
@@ -899,8 +1134,10 @@ def parse_thinkorswim_csv(content: str, account_id: int, conn=None, import_tz: s
     trade_history_rows = find_trade_history_section(sections)
 
     all_executions = []
+    multileg_fees = []
     if cash_rows:
-        all_executions.extend(parse_cash_balance_section(cash_rows, import_tz=import_tz))
+        for ex in parse_cash_balance_section(cash_rows, import_tz=import_tz):
+            (multileg_fees if ex.get('_fee_only') else all_executions).append(ex)
     if futures_rows:
         all_executions.extend(parse_futures_section_rows(futures_rows, import_tz=import_tz))
 
@@ -912,12 +1149,24 @@ def parse_thinkorswim_csv(content: str, account_id: int, conn=None, import_tz: s
         cb_exact_keys = {_cross_section_key(ex) for ex in all_executions}
         cb_qty_map: dict[tuple, int] = {}
         for ex in all_executions:
-            k = (ex.get('iso_date', ''), ex.get('ticker', ''), ex.get('action', ''), ex.get('price', 0.0))
+            k = (ex.get('iso_date', ''), ex.get('ticker', ''), _exec_contract(ex), ex.get('action', ''), ex.get('price', 0.0))
             cb_qty_map[k] = cb_qty_map.get(k, 0) + ex.get('qty', 0)
         for ex in parse_trade_history_section(trade_history_rows, import_tz=import_tz):
+            if ex.pop('_multileg', False):
+                net = ex.pop('_net_price', None)
+                if net is not None:
+                    for fee in multileg_fees:
+                        if (not fee.get('_used') and fee['iso_date'] == ex['iso_date']
+                                and fee['ticker'] == ex['ticker'] and fee['qty'] == ex['qty']
+                                and abs(fee['price'] - net) < 1e-9):
+                            ex['commission'] = fee['commission']
+                            fee['_used'] = True
+                            break
+                all_executions.append(ex)
+                continue
             if _cross_section_key(ex) in cb_exact_keys:
                 continue
-            k = (ex.get('iso_date', ''), ex.get('ticker', ''), ex.get('action', ''), ex.get('price', 0.0))
+            k = (ex.get('iso_date', ''), ex.get('ticker', ''), _exec_contract(ex), ex.get('action', ''), ex.get('price', 0.0))
             if cb_qty_map.get(k, 0) >= ex.get('qty', 0):
                 continue  # CB partial fills already cover this aggregated TH fill
             all_executions.append(ex)
@@ -925,7 +1174,8 @@ def parse_thinkorswim_csv(content: str, account_id: int, conn=None, import_tz: s
     return build_trades_from_executions(all_executions, account_id, conn)
 
 
-def build_trades_from_executions(all_executions: list[dict], account_id: int, conn=None) -> tuple[list[dict], int]:
+def build_trades_from_executions(all_executions: list[dict], account_id: int, conn=None, *,
+                                 commit: bool = True, dedup: bool = True) -> tuple[list[dict], int]:
     """
     Broker-agnostic half of the import pipeline. Takes execution dicts in the
     common shape (action BOT/SOLD, qty, ticker, price, instrument_type, option_*,
@@ -935,18 +1185,23 @@ def build_trades_from_executions(all_executions: list[dict], account_id: int, co
     positions already stored, grouping by position open/close cycles, and
     aggregating each group into a trade row. Every broker parser ends here so
     grouping and dedup behave identically regardless of the CSV format.
+
+    commit=False leaves the caller's transaction open (the Edge Trader sync runs a whole
+    Apply, or a dry run it rolls back, in one transaction). dedup=False skips the
+    per-account duplicate check for a caller that already removed known fills itself.
     """
     if not all_executions:
         return [], 0
 
     # DB-level dedup only — never dedupe within same file (Thinkorswim legitimately
     # emits identical time/price/qty fills for large split orders)
-    existing_fps = get_existing_fingerprints(conn, account_id) if conn else set()
+    existing_fps = get_existing_fingerprints(conn, account_id) if (conn and dedup) else Counter()
     skipped = 0
     unique_executions = []
     for exec_dict in all_executions:
         fp = execution_fingerprint(exec_dict)
-        if fp in existing_fps:
+        if existing_fps[fp] > 0:
+            existing_fps[fp] -= 1  # each stored copy covers one copy in the file
             skipped += 1
         else:
             # Enrich with ticker/date for serialization
@@ -974,8 +1229,14 @@ def build_trades_from_executions(all_executions: list[dict], account_id: int, co
                 continue
             k = _option_pos_key(ex['ticker'], ex['instrument_type'],
                                 ex.get('option_expiry'), ex.get('option_strike'), ex.get('option_type'))
-            if k in open_by_key:
-                absorbed.append((ex, open_by_key[k]))
+            # A single-leg contract goes through the regroup below with its stored open
+            # trade, so a later file that closes it and opens a new one makes two trades.
+            # Verticals keep no second strike to rebuild from, so they are merged in place.
+            pos = open_by_key.get(k)
+            if (pos and _is_vertical_group(pos['trade_group'])
+                    and _fmt_strike(ex.get('option_strike2')) == _fmt_strike(_vertical_second_strike(pos['trade_group']))
+                    and ex.get('option_strike2') not in (None, '')):
+                absorbed.append((ex, pos))
             else:
                 remaining.append(ex)
 
@@ -996,7 +1257,7 @@ def build_trades_from_executions(all_executions: list[dict], account_id: int, co
             # Use closing fill date for closed positions
             qty_b = sum(f['qty'] for f in all_fills if f['action'] == 'BOT')
             qty_s = sum(f['qty'] for f in all_fills if f['action'] == 'SOLD')
-            if qty_b == qty_s and all_fills:
+            if _is_flat(qty_b - qty_s) and all_fills:
                 side = pos['side']
                 exit_action = 'SOLD' if side == 'LONG' else 'BOT'
                 exit_fills = sorted([f for f in all_fills if f['action'] == exit_action],
@@ -1011,7 +1272,8 @@ def build_trades_from_executions(all_executions: list[dict], account_id: int, co
                  new_date, tg, account_id)
             )
 
-        conn.commit()
+        if commit:
+            conn.commit()
         unique_executions = remaining
 
     replaced: set[str] = set()
@@ -1040,7 +1302,8 @@ def build_trades_from_executions(all_executions: list[dict], account_id: int, co
             'option_strike': meta['option_strike'],
             'option_type': meta['option_type'],
             'source': 'imported',
-            'replaces': sorted({f['_old_group'] for f in fills if f.get('_old_group')}),
+            'replaces': sorted({f['_old_group'] for f in fills if f.get('_old_group')}
+                               | {g for f in fills for g in f.get('_old_groups', [])}),
         })
 
     return trades, skipped
@@ -1539,6 +1802,7 @@ BROKER_LABELS = {
     'thinkorswim': 'Thinkorswim',
     'ibkr': 'Interactive Brokers',
     'generic': 'the generic template',
+    **broker_formats.LABELS,
 }
 
 
@@ -1555,6 +1819,9 @@ def detect_broker(content: str) -> str | None:
     if ('CASH BALANCE' in upper or 'ACCOUNT STATEMENT' in upper
             or 'ACCOUNT TRADE HISTORY' in upper or 'FUTURES STATEMENTS' in upper):
         return 'thinkorswim'
+    found = broker_formats.detect(content)
+    if found:
+        return found
     # Checked last: the first non-empty row is a header with the template's columns.
     for cells in csv.reader(io.StringIO(head)):
         if not any(c.strip() for c in cells):
@@ -1563,11 +1830,45 @@ def detect_broker(content: str) -> str | None:
     return None
 
 
-def parse_broker_csv(content: str, broker: str, account_id: int, conn=None, import_tz: str = IMPORT_LOCAL_TZ) -> tuple[list[dict], int]:
+def _position_sizes_before(conn, account_id: int):
+    """Signed size of each position just before a file's first fill for it, keyed like
+    broker_formats.position_key, so a file that starts by closing or flipping a position
+    is read right. Only stored fills earlier than the file count: a re-import of the
+    same file must not see its own fills as an open position."""
+    def sizes(first_fill: dict) -> dict:
+        out = {}
+        tickers = sorted({k[0] for k in first_fill})
+        if not tickers:
+            return out
+        rows = conn.execute(
+            f"SELECT ticker, instrument_type, option_expiry, option_strike, option_type, executions "
+            f"FROM trades WHERE account_id = ? AND ticker IN ({','.join('?' * len(tickers))})",
+            (account_id, *tickers)).fetchall()
+        for row in rows:
+            key = (row['ticker'], row['instrument_type'], row['option_expiry'],
+                   row['option_strike'], row['option_type'])
+            cutoff = first_fill.get(key)
+            if cutoff is None:
+                continue
+            for e in json.loads(row['executions'] or '[]'):
+                when = (e.get('iso_date') or normalize_date(e.get('date', '')), e.get('time') or '')
+                if when < cutoff:
+                    qty = e.get('qty', 0)
+                    out[key] = out.get(key, 0) + (qty if e.get('action') == 'BOT' else -qty)
+        return out
+    return sizes
+
+
+def parse_broker_csv(content: str, broker: str, account_id: int, conn=None, *,
+                     timezone: str | None = None, source_account: str | None = None,
+                     warnings: list | None = None,
+                     import_tz: str = IMPORT_LOCAL_TZ) -> tuple[list[dict], int]:
     """
-    Route a CSV to the right broker parser. broker is a BROKER_PARSERS key or
-    'auto'. An explicit broker that clearly does not match the file raises a
-    ValueError with a hint, instead of importing zero trades silently.
+    Route a CSV to the right broker parser. broker is a BROKER_PARSERS key, a
+    broker_formats key, or 'auto'. An explicit broker that clearly does not match
+    the file raises a ValueError with a hint, instead of importing zero trades silently.
+    timezone and source_account apply to the broker_formats exports only; notes the
+    user should see (missing fees, for example) are appended to warnings.
     import_tz: the local timezone Thinkorswim's desktop app was running in
     when it wrote the export, used to convert fill times to exchange (Eastern)
     time. Defaults to IMPORT_LOCAL_TZ; callers should normally pass the
@@ -1576,18 +1877,40 @@ def parse_broker_csv(content: str, broker: str, account_id: int, conn=None, impo
     key = (broker or 'auto').strip().lower()
     detected = detect_broker(content)
 
+    if not detected and key in ('auto', 'ninjatrader'):
+        report = broker_formats.finished_trades_report(content)
+        if report:
+            raise ValueError(report)
+
     if key == 'auto':
         if not detected:
             raise ValueError(
-                "Could not recognise this CSV. Pick the broker from the dropdown, "
-                "export an account statement from Thinkorswim or an Activity "
-                "Statement from Interactive Brokers, or copy your fills into the "
+                "Could not recognise this CSV. Pick the broker from the dropdown. "
+                "Supported exports: Thinkorswim account statement, Interactive Brokers "
+                "Activity Statement, Tradovate Orders, NinjaTrader Executions, TopstepX "
+                "trades, Webull order history, tastytrade transactions, TradeStation activity, "
+                "Power E*TRADE orders. Otherwise copy your fills into the "
                 "generic template (Import page, 'Broker not listed?')."
             )
         key = detected
 
-    if key not in BROKER_PARSERS:
+    if key not in BROKER_PARSERS and key not in broker_formats.SPEC_BY_KEY:
         raise ValueError(f"Unsupported broker '{broker}'. Supported: {', '.join(BROKER_LABELS.values())}.")
+
+    if key in broker_formats.SPEC_BY_KEY:
+        # The chosen broker's own columns decide, so a file another reader would also
+        # recognise is not refused.
+        missing = broker_formats.missing_columns(content, key)
+        if missing:
+            hint = (f" It looks like an export from {BROKER_LABELS[detected]}." if detected and detected != key else "")
+            raise ValueError(
+                f"This file does not have the columns of a {BROKER_LABELS[key]} export "
+                f"(missing: {', '.join(missing)}).{hint}"
+            )
+        executions = broker_formats.parse_rows(
+            content, key, timezone or broker_formats.DEFAULT_TIMEZONE, source_account, warnings,
+            open_positions=_position_sizes_before(conn, account_id) if conn else None)
+        return build_trades_from_executions(executions, account_id, conn)
 
     if detected and detected != key:
         raise ValueError(

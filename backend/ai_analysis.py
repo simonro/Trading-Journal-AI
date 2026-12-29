@@ -5,10 +5,29 @@ import os
 import re
 from pathlib import Path
 from dotenv import load_dotenv
+from database import in_marks
+
+
+def side_for_ai(t) -> str:
+    """The trade's side as the model should read it.
+
+    The stored side is the opening action (LONG = bought to open, SHORT = sold to open). For
+    options that says nothing about direction: a bought put is a bearish trade and a sold put
+    or put credit spread a bullish one. Options therefore get the market view spelled out,
+    e.g. "LONG (bought put, bearish)". Stocks and futures keep the plain side.
+    """
+    side = str(t.get('side') or '').upper()
+    kind = str(t.get('option_type') or '').upper()
+    if (str(t.get('instrument_type') or '').upper() != 'OPTION'
+            or kind not in ('PUT', 'CALL') or side not in ('LONG', 'SHORT')):
+        return t.get('side') or ''
+    bullish = (kind == 'CALL') == (side == 'LONG')
+    action = 'bought' if side == 'LONG' else 'sold'
+    return f"{side} ({action} {kind.lower()}, {'bullish' if bullish else 'bearish'})"
 
 load_dotenv()
 
-MODEL = "claude-opus-5"
+MODEL = "claude-opus-5-5"
 
 DIARY_SYSTEM_PROMPT = """You are an expert trading coach analyzing a trader's handwritten or typed diary entry.
 
@@ -158,7 +177,7 @@ def response_text(response) -> str:
     """Concatenate the text blocks of a Messages API response.
 
     `response.content` is a list of blocks and the FIRST one is not necessarily
-    text. On Claude Opus 5 adaptive thinking is on by default, so content[0] is
+    text. On Claude Opus 5.5 adaptive thinking is on by default, so content[0] is
     typically a ThinkingBlock — indexing it raises
     "'ThinkingBlock' object has no attribute 'text'". Always select by .type.
     """
@@ -166,7 +185,7 @@ def response_text(response) -> str:
     return "".join(parts).strip()
 
 
-# The per-trade JSON grows with the number of diary lines, and on Opus 5 adaptive
+# The per-trade JSON grows with the number of diary lines, and on Opus 5.5 adaptive
 # thinking spends from the SAME max_tokens budget, so a tight cap truncates the
 # JSON mid-string and json.loads() reports a meaningless column number instead of
 # the real problem. Sized for a full day of trades plus thinking.
@@ -222,7 +241,7 @@ def analyze_diary_entry(image_path: str, entry_date: str, trades_context: list[d
     for t in trades_context:
         line = (
             f"- trade_group: {t['trade_group']} | ticker: {t['ticker']} | "
-            f"instrument: {t['instrument_type']} | side: {t['side']} | "
+            f"instrument: {t['instrument_type']} | side: {side_for_ai(t)} | "
             f"avg_entry: ${t.get('avg_entry', 'N/A')} | avg_exit: ${t.get('avg_exit', 'N/A')} | "
             f"first_entry_time: {t.get('first_entry_time', 'N/A')} | "
             f"last_exit_time: {t.get('last_exit_time', 'N/A')} | "
@@ -282,7 +301,7 @@ def analyze_diary_text(text_content: str, entry_date: str, trades_context: list[
     for t in trades_context:
         line = (
             f"- trade_group: {t['trade_group']} | ticker: {t['ticker']} | "
-            f"side: {t['side']} | avg_entry: ${t.get('avg_entry', 'N/A')} | "
+            f"side: {side_for_ai(t)} | avg_entry: ${t.get('avg_entry', 'N/A')} | "
             f"avg_exit: ${t.get('avg_exit', 'N/A')} | "
             f"first_entry_time: {t.get('first_entry_time', 'N/A')} | "
             f"net_pnl: ${t.get('net_pnl', 0):.2f}"
@@ -341,7 +360,14 @@ def save_analysis_to_db(conn, diary_entry_id: int, analysis: dict):
     """
     Persist trade_analysis rows and trade_tags from Claude's response.
     Uses INSERT OR REPLACE so re-uploading a diary updates existing analysis.
+    Rows belong to the diary entry's account: trade_group names repeat across accounts.
     """
+    row = conn.execute(
+        "SELECT account_id FROM diary_entries WHERE id = ?", (diary_entry_id,)
+    ).fetchone()
+    if not row:
+        return
+    account_id = row[0]
     for ta in analysis.get('trade_analyses', []):
         trade_group = ta.get('trade_group')
         if not trade_group:
@@ -352,12 +378,12 @@ def save_analysis_to_db(conn, diary_entry_id: int, analysis: dict):
         # Upsert trade_analysis (includes target_price)
         conn.execute("""
             INSERT INTO trade_analysis
-                (trade_group, ticker, date, strategy, stop_loss, target_price,
+                (trade_group, account_id, ticker, date, strategy, stop_loss, target_price,
                  risk_per_trade, risk_reward, r_multiple, entry_reason, exit_reason,
                  mistakes, emotional_state, notes, ai_feedback,
                  match_confidence, match_notes, diary_entry_id, idea_source)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(trade_group) DO UPDATE SET
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(trade_group, account_id) DO UPDATE SET
                 strategy=excluded.strategy,
                 stop_loss=excluded.stop_loss,
                 target_price=excluded.target_price,
@@ -376,6 +402,7 @@ def save_analysis_to_db(conn, diary_entry_id: int, analysis: dict):
                 idea_source=excluded.idea_source
         """, (
             trade_group,
+            account_id,
             ta.get('ticker', ''),
             analysis.get('diary_date', ''),
             ta.get('strategy'),
@@ -398,14 +425,15 @@ def save_analysis_to_db(conn, diary_entry_id: int, analysis: dict):
 
         # Clear and reinsert tags for this trade_group (AI source only)
         conn.execute(
-            "DELETE FROM trade_tags WHERE trade_group = ? AND source = 'ai'",
-            (trade_group,)
+            "DELETE FROM trade_tags WHERE trade_group = ? AND account_id = ? AND source = 'ai'",
+            (trade_group, account_id)
         )
         for tag in ta.get('tags', []):
             if tag.get('type') and tag.get('value'):
                 conn.execute(
-                    "INSERT INTO trade_tags (trade_group, tag_type, tag_value, source) VALUES (?,?,?,?)",
-                    (trade_group, tag['type'], tag['value'], 'ai')
+                    "INSERT INTO trade_tags (trade_group, account_id, tag_type, tag_value, source) "
+                    "VALUES (?,?,?,?,?)",
+                    (trade_group, account_id, tag['type'], tag['value'], 'ai')
                 )
 
     conn.commit()
@@ -465,6 +493,7 @@ def build_trades_context(conn, entry_date: str, account_id: int) -> list[dict]:
             'ticker': trade['ticker'],
             'instrument_type': trade['instrument_type'],
             'side': trade['side'],
+            'option_type': trade.get('option_type'),
             'avg_entry': avg_entry,
             'avg_exit': avg_exit,
             'first_entry_time': first_entry_time,
@@ -526,17 +555,19 @@ If the data doesn't support a conclusion, say so — never fabricate numbers."""
 
 
 def build_brain_context(conn, account_id) -> str:
-    """Build a compact trading context string for Brain's system prompt."""
-    rows = conn.execute("""
-        SELECT t.date, t.ticker, t.side, t.instrument_type, t.net_pnl, t.gross_pnl,
+    """Build a compact trading context string for Brain's system prompt.
+    account_id is a list of account ids, or None for all accounts."""
+    ids = account_id or []
+    rows = conn.execute(f"""
+        SELECT t.date, t.ticker, t.side, t.instrument_type, t.option_type, t.net_pnl, t.gross_pnl,
                ta.strategy, ta.r_multiple, ta.emotional_state, ta.mistakes,
                ta.stop_loss, ta.target_price
         FROM trades t
-        LEFT JOIN trade_analysis ta ON t.trade_group = ta.trade_group
-        WHERE (? IS NULL OR t.account_id = ?)
+        LEFT JOIN trade_analysis ta ON ta.trade_group = t.trade_group AND ta.account_id = t.account_id
+        WHERE {f"t.account_id IN ({in_marks(ids)})" if ids else "1=1"}
         ORDER BY t.date DESC, t.id DESC
         LIMIT 300
-    """, (account_id, account_id)).fetchall()
+    """, ids).fetchall()
 
     trades = [dict(r) for r in rows]
     if not trades:
@@ -575,7 +606,7 @@ def build_brain_context(conn, account_id) -> str:
 
     trade_lines = []
     for t in trades[:50]:
-        line = f"  {t['date']} | {t['ticker']} | {t['side']} | ${t['net_pnl']:.2f}"
+        line = f"  {t['date']} | {t['ticker']} | {side_for_ai(t)} | ${t['net_pnl']:.2f}"
         if t['strategy']:
             line += f" | {t['strategy']}"
         if t['r_multiple'] is not None:
@@ -587,11 +618,11 @@ def build_brain_context(conn, account_id) -> str:
         trade_lines.append(line)
 
     # Diary summaries
-    diary_rows = conn.execute("""
+    diary_rows = conn.execute(f"""
         SELECT entry_date, ai_analysis FROM diary_entries
-        WHERE (? IS NULL OR account_id = ?) AND ai_analysis IS NOT NULL
+        WHERE {f"account_id IN ({in_marks(ids)})" if ids else "1=1"} AND ai_analysis IS NOT NULL
         ORDER BY entry_date DESC LIMIT 10
-    """, (account_id, account_id)).fetchall()
+    """, ids).fetchall()
 
     diary_lines = []
     for d in diary_rows:
@@ -669,7 +700,7 @@ def generate_weekly_summary(week_context: dict) -> dict:
         day_pnl = sum(t.get("net_pnl") or 0 for t in day_trades)
         lines = [f"--- {day} (${day_pnl:+.2f}, {len(day_trades)} trades) ---"]
         for t in day_trades:
-            line = f"  {t.get('ticker', '')} {t.get('side', '')} ${t.get('net_pnl') or 0:.2f}"
+            line = f"  {t.get('ticker', '')} {side_for_ai(t)} ${t.get('net_pnl') or 0:.2f}"
             if t.get("strategy"):
                 line += f" | {t['strategy']}"
             if t.get("r_multiple") is not None:
@@ -738,3 +769,52 @@ def generate_brain_response(messages: list[dict], context: str) -> str:
         messages=claude_messages,
     )
     return response_text(response)
+
+
+# ── Leak Finder sentences ───────────────────────────────────────────────────────
+
+LEAKS_PROMPT = """You explain a trader's own statistics in plain words. You get a JSON list of findings
+from their trading journal. Each finding is a group of their trades sharing one thing known at
+entry (entry time, trade number of the day, how the day stood, size, instrument, a diary tag...).
+
+kind "leak": the group lost money in total over the period.
+kind "edge": the group made more per trade than the rest.
+kind "new_leak_last_30_days": losing over the last 30 days, not over the whole period.
+
+For each finding write ONE sentence, at most 30 words, that says what the numbers show and why a
+trader would care. Rules:
+- Use only the numbers given. Never invent a figure, a cause or a market fact.
+- Dollar figures are whole dollars with a $ sign. Use "a trade" for averages.
+- If confidence is "noise", say the sample may be noise.
+- If diary_based is true, note it rests on the trades that have diary notes.
+- If overlap_trades > 0, you may say it overlaps an earlier finding.
+- No advice to buy or sell anything, no predictions, no exclamation marks.
+- Never use an em dash or en dash. Use commas or periods.
+
+Reply with JSON only: {"sentences": {"<id>": "<sentence>", ...}} covering every id."""
+
+LEAKS_MAX_TOKENS = 4000
+
+
+def explain_leaks(findings: list[dict]) -> dict:
+    """One sentence per finding id, written from the numbers only."""
+    if not findings:
+        return {}
+    client = get_client()
+    response = client.messages.create(
+        model=MODEL,
+        max_tokens=LEAKS_MAX_TOKENS,
+        system=LEAKS_PROMPT,
+        messages=[{"role": "user", "content": json.dumps(findings, indent=1)}],
+    )
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        raise ValueError(f"The leak explanations hit the {LEAKS_MAX_TOKENS}-token limit and were cut off.")
+    raw = response_text(response)
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\n?", "", raw)
+        raw = re.sub(r"\n?```$", "", raw)
+    sentences = json.loads(raw).get("sentences") or {}
+    ids = {f["id"] for f in findings}
+    # keep only ids we asked about, and strip any dash the model slipped in anyway
+    return {k: str(v).replace("\u2014", ",").replace("\u2013", "-").strip()
+            for k, v in sentences.items() if k in ids and v}

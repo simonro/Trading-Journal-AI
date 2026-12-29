@@ -1,11 +1,15 @@
 import { excursionText } from '../utils/excursions';
-import { useState, useEffect } from 'react';
+import { pointValue, loadPointValues } from '../pointValue';
+import { useState, useEffect, useMemo } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, PlusCircle, Trash2, Pencil } from 'lucide-react';
-import { tradesApi, chartApi } from '../api';
+import { tradesApi, chartApi, edgeSyncApi } from '../api';
 import TradingChart from './TradingChart';
 import TradeExits from './exitlab/TradeExits';
+import TradeTimeline from './TradeTimeline';
+import { etParts, prepareEvents } from './edgeEvents';
 import { DemoLabel } from './exitlab/shared';
 import { PageHeader, KpiStrip, KpiCell, MoneyValue, PanelHead } from './ui';
+import { sideInfo, sideLabel } from '../sideLabel';
 
 const fmt$ = (v) => {
   if (v == null) return '—';
@@ -26,6 +30,18 @@ function parseExecs(trade) {
   try { return JSON.parse(raw); } catch { return []; }
 }
 
+// Dollars per point: 100 for an option; for a closed future the point value it was booked
+// with (gross P&L over the price move), else the futures table; 1 for a stock.
+function tradeMultiplier(trade, avgEntry, avgExit, qty) {
+  const kind = (trade.instrument_type || 'STOCK').toUpperCase();
+  if (kind === 'FUTURE' && avgEntry != null && avgExit != null && qty && trade.gross_pnl) {
+    const move = (trade.side === 'SHORT' ? avgEntry - avgExit : avgExit - avgEntry) * qty;
+    const implied = Math.abs(move) > 1e-9 ? trade.gross_pnl / move : null;
+    if (implied && implied > 0) return implied;
+  }
+  return pointValue(kind, trade.ticker);
+}
+
 export function computeStats(trade) {
   const execs = parseExecs(trade);
   const side = trade.side;
@@ -41,8 +57,15 @@ export function computeStats(trade) {
   const avgEntry = avgPrice(entryFills);
   const avgExit  = avgPrice(exitFills);
   const totalQty = entryFills.reduce((s, f) => s + (f.qty || 0), 0);
-  const adjustedCost = avgEntry ? avgEntry * totalQty : null;
-  const netRoi = adjustedCost ? (trade.net_pnl / adjustedCost * 100) : null;
+  const multiplier = tradeMultiplier(trade, avgEntry, avgExit, totalQty);
+  const adjustedCost = avgEntry ? avgEntry * totalQty * multiplier : null;
+  // ROI on futures notional says nothing about return on margin, so it is not shown.
+  const isFuture = (trade.instrument_type || '').toUpperCase() === 'FUTURE';
+  const netRoi = adjustedCost && !isFuture && trade.net_pnl != null ? (trade.net_pnl / adjustedCost * 100) : null;
+  // A cash-secured put ties up strike x 100 per contract.
+  const collateral = (trade.instrument_type || '').toUpperCase() === 'OPTION' && side === 'SHORT'
+    && trade.option_type === 'PUT' && trade.option_strike ? trade.option_strike * 100 * totalQty : null;
+  const collateralRoi = collateral && trade.net_pnl != null ? (trade.net_pnl / collateral * 100) : null;
 
   // Sort by full date+time (not time alone) so multi-day trades order correctly.
   const sortedExecs = [...execs]
@@ -84,7 +107,8 @@ export function computeStats(trade) {
   const isClosed = exitFills.length > 0;
   const isWin = (trade.net_pnl || 0) > 0;
 
-  return { avgEntry, avgExit, totalQty, adjustedCost, netRoi, openTime, closeTime, openDate, closeDate, holdMinutes, fmtHold, isClosed, isWin, entryFills, exitFills };
+  return {
+    multiplier, avgEntry, avgExit, totalQty, adjustedCost, netRoi, collateral, collateralRoi, openTime, closeTime, openDate, closeDate, holdMinutes, fmtHold, isClosed, isWin, entryFills, exitFills };
 }
 
 // ── Stat row helper ────────────────────────────────────────────────────────────
@@ -222,13 +246,15 @@ const SCENARIOS = [
   { label: 'End of day', offsetMin: null },
 ];
 
-function getPriceAt(bars, hhmm) {
-  if (!bars.length) return null;
+export function getPriceAt(bars, hhmm) {
+  // The Eastern offset comes from the date: the first bar's UTC hour cannot tell summer from winter.
+  const firstET = etParts(bars[0]?.t);
+  if (!firstET) return null;
   const firstD = new Date(bars[0].t);
   const firstUTCMin = firstD.getUTCHours() * 60 + firstD.getUTCMinutes();
-  const etOffset = firstUTCMin >= 780 ? -4 : -5;
+  const [firstH, firstM] = firstET.time.split(':').map(Number);
   const [h, m] = hhmm.split(':').map(Number);
-  const scenarioUTCMin = (h - etOffset) * 60 + m;
+  const scenarioUTCMin = h * 60 + m + firstUTCMin - (firstH * 60 + firstM);
   for (const bar of bars) {
     const d = new Date(bar.t);
     if (d.getUTCHours() * 60 + d.getUTCMinutes() >= scenarioUTCMin) return bar.c;
@@ -259,6 +285,7 @@ function computeWhatIf(bars, stats, trade) {
 }
 
 const EMPTY_EXEC = { action: 'BOT', qty: '', price: '0.00', commission: '0.00', date: '', time: '' };
+const NO_EVENTS = [];
 
 // ── Main TradeDetail component ────────────────────────────────────────────────
 
@@ -367,12 +394,36 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
     tradesApi.getAnalysisOptions().then(r => setAnalysisOptions(r.data)).catch(() => {});
   }, []);
 
+  // Stop, target and note events synced from Edge Trader, for the Timeline and the chart.
+  const [eventsState, setEventsState] = useState({ status: 'loading', list: NO_EVENTS, error: null });
   useEffect(() => {
-    tradesApi.getAnalysis(trade.trade_group).then(r => {
+    let alive = true;
+    setEventsState({ status: 'loading', list: NO_EVENTS, error: null });
+    edgeSyncApi.tradeEvents(trade.trade_group, trade.account_id)
+      .then(r => { if (alive) setEventsState({ status: 'ok', list: r.data?.events || NO_EVENTS, error: null }); })
+      .catch(e => {
+        if (!alive) return;
+        // A journal without the sync endpoint simply has no events yet.
+        if (e.response?.status === 404) setEventsState({ status: 'ok', list: NO_EVENTS, error: null });
+        else setEventsState({ status: 'error', list: NO_EVENTS, error: e.response?.data?.detail || e.message });
+      });
+    return () => { alive = false; };
+  }, [trade.trade_group, trade.account_id]);
+  const timelineEvents = useMemo(() => prepareEvents(eventsState.list), [eventsState.list]);
+  // Stable across renders, so hovering the Timeline never rebuilds (and un-zooms) the chart.
+  const chartExecs = useMemo(() => parseExecs(trade), [trade]);
+  // Timeline event shown on the chart: the hovered or focused one, else the pinned one.
+  const [tlPreview, setTlPreview] = useState(null);
+  const [tlPinned, setTlPinned] = useState(null);
+  useEffect(() => { setTlPreview(null); setTlPinned(null); }, [timelineEvents]);
+  const pinTimelineEvent = (e) => setTlPinned(p => (p && (p.id ?? p._i) === (e.id ?? e._i) ? null : e));
+
+  useEffect(() => {
+    tradesApi.getAnalysis(trade.trade_group, trade.account_id).then(r => {
       setAnalysis(r.data.analysis || {});
       setTags(r.data.tags || []);
     }).catch(() => setAnalysis({}));
-  }, [trade.trade_group]);
+  }, [trade.trade_group, trade.account_id]);
 
   // ── Execution handlers ────────────────────────────────────────────────────
 
@@ -439,7 +490,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
   const handleSaveStats = async () => {
     setSavingStats(true);
     try {
-      const res = await tradesApi.updateAnalysis(trade.trade_group, {
+      const res = await tradesApi.updateAnalysis(trade.trade_group, trade.account_id, {
         strategy: statsForm.strategy || null,
         idea_source: statsForm.idea_source || null,
         stop_loss: toNum(statsForm.stop_loss),
@@ -458,7 +509,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
   const handleSaveStrategy = async () => {
     setSavingStrategy(true);
     try {
-      const res = await tradesApi.updateAnalysis(trade.trade_group, {
+      const res = await tradesApi.updateAnalysis(trade.trade_group, trade.account_id, {
         entry_reason: strategyForm.entry_reason || null,
         exit_reason:  strategyForm.exit_reason  || null,
         mistakes:     strategyForm.mistakes     || null,
@@ -479,7 +530,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
     setSavingTag(true);
     setTagError(null);
     try {
-      const res = await tradesApi.addTag(trade.trade_group, tagForm);
+      const res = await tradesApi.addTag(trade.trade_group, trade.account_id, tagForm);
       setTags(prev => [...prev, res.data]);
       setTagForm({ tag_type: 'strategy', tag_value: '' });
       setAddingTag(false);
@@ -501,6 +552,8 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
 
   // ── Computed values ───────────────────────────────────────────────────────
 
+  const [, setPointValuesReady] = useState(false);
+  useEffect(() => { let alive = true; loadPointValues().then(() => { if (alive) setPointValuesReady(true); }); return () => { alive = false; }; }, []);
   const stats = computeStats(trade);
 
   useEffect(() => {
@@ -519,7 +572,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
   const riskPerShare = analysis?.stop_loss && stats.avgEntry
     ? Math.abs(stats.avgEntry - analysis.stop_loss) : null;
   const tradeRisk = riskPerShare && stats.totalQty
-    ? -(riskPerShare * stats.totalQty) : analysis?.risk_per_trade ? -Math.abs(analysis.risk_per_trade) : null;
+    ? -(riskPerShare * stats.totalQty * stats.multiplier) : analysis?.risk_per_trade ? -Math.abs(analysis.risk_per_trade) : null;
   const plannedR  = analysis?.risk_reward ? `${Number(analysis.risk_reward).toFixed(2)}R` : null;
   const realizedR = analysis?.r_multiple != null ? `${Number(analysis.r_multiple).toFixed(2)}R` : null;
 
@@ -550,7 +603,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
         subtitle={<>
           <span className="num">{trade.date}</span>
           {' / '}{trade.instrument_type ? trade.instrument_type.charAt(0) + trade.instrument_type.slice(1).toLowerCase() : 'Stock'}
-          {' / '}{trade.side === 'LONG' ? 'Long' : trade.side === 'SHORT' ? 'Short' : trade.side}
+          {' / '}<span title={sideInfo(trade).title}>{sideLabel(trade)}</span>
           {stats.openTime && <> · Opened <span className="num">{stats.openTime.slice(0, 5)}</span></>}
           {stats.closeTime && stats.isClosed && <> · Closed <span className="num">{stats.closeTime.slice(0, 5)}</span></>}
           {stats.holdMinutes != null && <> · Held <span className="num">{stats.fmtHold(stats.holdMinutes)}</span></>}
@@ -581,7 +634,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
       >
         {tab !== 'Exits' && <DemoLabel show={trade.source === 'demo'} />}
         <div style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
-          <span className="chip">{trade.side}</span>
+          <span className="chip" title={sideInfo(trade).title}>{sideLabel(trade).toUpperCase()}</span>
           <span className="chip">{stats.isClosed ? 'Closed' : 'Open'}</span>
           {stats.isClosed && (
             <span className={`chip ${stats.isWin ? 'pos' : 'neg'}`}>{stats.isWin ? 'Win' : 'Loss'}</span>
@@ -623,9 +676,12 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
             <TradingChart
               ticker={trade.ticker}
               date={trade.date}
-              executions={parseExecs(trade)}
+              executions={chartExecs}
               side={trade.side}
               analysis={analysis}
+              events={timelineEvents}
+              instrumentType={trade.instrument_type}
+              highlight={tlPreview || tlPinned}
               height={520}
             />
           </section>}
@@ -689,10 +745,12 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
                   )}
                 </div>
 
-                <StatRow label="Side" value={trade.side} />
-                <StatRow label="Stocks traded" value={stats.totalQty || '—'} />
+                <StatRow label="Side" value={sideInfo(trade).mechanics ? `${sideLabel(trade)}, ${sideInfo(trade).mechanics.toLowerCase()}` : sideLabel(trade)} />
+                <StatRow label={(trade.instrument_type || 'STOCK').toUpperCase() === 'STOCK' ? 'Stocks traded' : 'Contracts traded'} value={stats.totalQty || '—'} />
                 <StatRow label="Commissions & Fees" value={trade.commissions ? fmt$(trade.commissions) : '—'} />
-                <StatRow label="Net ROI" value={stats.netRoi != null ? `${stats.netRoi >= 0 ? '+' : ''}${stats.netRoi.toFixed(2)}%` : '—'} valueColor={stats.netRoi != null ? (stats.netRoi >= 0 ? 'var(--green)' : 'var(--red)') : undefined} />
+                <StatRow label="Return on Collateral" value={stats.collateralRoi != null ? `${stats.collateralRoi >= 0 ? '+' : ''}${stats.collateralRoi.toFixed(2)}%` : '—'} valueColor={stats.collateralRoi != null ? (stats.collateralRoi >= 0 ? 'var(--green)' : 'var(--red)') : undefined} />
+                <StatRow label="Collateral" value={stats.collateral ? fmt$(stats.collateral) : '—'} />
+                <StatRow label={(trade.instrument_type || '').toUpperCase() === 'OPTION' && trade.side === 'SHORT' ? 'Net ROI (on premium)' : 'Net ROI'} value={stats.netRoi != null ? `${stats.netRoi >= 0 ? '+' : ''}${stats.netRoi.toFixed(2)}%` : '—'} valueColor={stats.netRoi != null ? (stats.netRoi >= 0 ? 'var(--green)' : 'var(--red)') : undefined} />
                 <StatRow label="Gross P&L" value={trade.gross_pnl != null ? fmt$(trade.gross_pnl) : '—'} valueColor={trade.gross_pnl >= 0 ? 'var(--green)' : 'var(--red)'} />
                 <StatRow label="Adjusted Cost" value={stats.adjustedCost ? fmt$(stats.adjustedCost) : '—'} />
                 <StatRow label="Average Entry" value={stats.avgEntry ? `$${stats.avgEntry.toFixed(2)}` : '—'} />
@@ -1081,8 +1139,18 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
           </div>
         </section>
 
-        {/* Beside the tabs: notes, tags, AI analysis, what-if */}
+        {/* Beside the tabs: Edge Trader timeline, notes, tags, AI analysis, what-if */}
         <div className="stack">
+          <TradeTimeline
+            status={eventsState.status}
+            events={timelineEvents}
+            tradeDate={trade.date}
+            error={eventsState.error}
+            pinned={tlPinned}
+            onPreview={setTlPreview}
+            onPin={pinTimelineEvent}
+          />
+
           {/* Strategy & notes */}
           {analysis && (analysis.entry_reason || analysis.exit_reason || analysis.mistakes) && (
             <section className="card">

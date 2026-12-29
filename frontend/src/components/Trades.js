@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { Search, ChevronUp, ChevronDown } from 'lucide-react';
-import { tradesApi } from '../api';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Search, ChevronUp, ChevronDown, Tags } from 'lucide-react';
+import { tradesApi, accountsApi } from '../api';
 import TradeRow from './TradeRow';
+import TagSheet from './TagSheet';
 import { PageHeader, KpiStrip, KpiCell, MoneyValue } from './ui';
 
 const PAGE_SIZE = 25;
@@ -40,6 +41,12 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
   }, []);
   useEffect(() => { reloadCustomSetups(); }, [reloadCustomSetups]);
 
+  // Accounts for the row menu's "Move to account".
+  const [accounts, setAccounts] = useState([]);
+  useEffect(() => {
+    accountsApi.list().then(res => setAccounts(res.data || [])).catch(() => { /* Move shows no targets */ });
+  }, []);
+
   const [sortCol, setSortCol] = useState('datetime');
   const [sortDir, setSortDir] = useState('desc');
 
@@ -48,20 +55,27 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
   const [dateFrom, setDateFrom] = useState(initialDateFrom);
   const [dateTo, setDateTo] = useState(initialDateTo);
 
+  // What the list shows, and what Tag in bulk downloads.
+  const filters = useMemo(() => ({
+    ...(accountId != null && { account_id: accountId }),
+    ...(ticker && { ticker }),
+    ...(instrType && { instrument_type: instrType }),
+    ...(dateFrom && { date_from: dateFrom }),
+    ...(dateTo && { date_to: dateTo }),
+  }), [accountId, ticker, instrType, dateFrom, dateTo]);
+  const [tagging, setTagging] = useState(false);
+  // The setup cells keep their own copy of a trade's setup, so applied tags need fresh rows.
+  const [rowsVersion, setRowsVersion] = useState(0);
+
   // A slow reply from an earlier filter must not overwrite the newest one.
   const loadRun = useRef(0);
-  const load = useCallback(async () => {
+  // quiet: refresh in place after a move or delete, without skeleton rows (keeps scroll and focus).
+  const load = useCallback(async ({ quiet = false } = {}) => {
     const run = ++loadRun.current;
-    setLoading(true);
+    if (!quiet) setLoading(true);
     setError(null);
     try {
-      const params = {};
-      if (accountId != null) params.account_id = accountId;
-      if (ticker) params.ticker = ticker;
-      if (instrType) params.instrument_type = instrType;
-      if (dateFrom) params.date_from = dateFrom;
-      if (dateTo) params.date_to = dateTo;
-      const res = await tradesApi.list(params);
+      const res = await tradesApi.list(filters);
       if (run !== loadRun.current) return;
       setTrades(res.data);
     } catch (e) {
@@ -70,7 +84,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
     } finally {
       if (run === loadRun.current) setLoading(false);
     }
-  }, [accountId, ticker, instrType, dateFrom, dateTo]);
+  }, [filters]);
 
   useEffect(() => { load(); setPage(1); }, [load]);
 
@@ -108,6 +122,22 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
 
   const paginated = sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
   const totalPages = Math.ceil(sorted.length / PAGE_SIZE);
+  // Deleting the last trade on the last page must not leave an empty "Page 2 of 1".
+  useEffect(() => {
+    if (totalPages > 0 && page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
+  const tableRef = useRef(null);
+  const afterRowAction = useCallback(async (what) => {
+    await load({ quiet: true });
+    if (what === 'deleted') tableRef.current?.focus();
+  }, [load]);
+
+  const afterTagging = async () => {
+    await Promise.all([load({ quiet: true }), reloadCustomSetups()]);
+    setRowsVersion(v => v + 1);
+  };
+
   const firstShown = sorted.length ? (page - 1) * PAGE_SIZE + 1 : 0;
   const lastShown = Math.min(page * PAGE_SIZE, sorted.length);
 
@@ -129,6 +159,11 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
       <PageHeader
         title="Trade View"
         subtitle="Click a row to open the trade. The Setup column is editable in place."
+        actions={(
+          <button type="button" className="btn btn-secondary" onClick={() => setTagging(true)}>
+            <Tags size={16} aria-hidden="true" /> Tag in bulk
+          </button>
+        )}
       />
 
       <KpiStrip label="Filtered trade summary">
@@ -187,7 +222,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
         </div>
       )}
 
-      <section className="card panel-flush" aria-label="Trades">
+      <section className="card panel-flush trades-panel" aria-label="Trades" ref={tableRef} tabIndex={-1}>
         <div className="table-container">
           <table style={{ minWidth: 980 }}>
             <thead>
@@ -201,33 +236,35 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
                 <th title="MFE / MAE / exit efficiency: best gain reached, worst loss reached, and the share of the move you captured">MFE / MAE / Exit</th>
                 {sortTh('r_multiple', 'R', 'num')}
                 <th><span className="sr-only">Expand</span></th>
+                <th><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
                 [...Array(5)].map((_, i) => (
                   <tr key={i}>
-                    {[...Array(9)].map((_, j) => (
+                    {[...Array(10)].map((_, j) => (
                       <td key={j}><div className="skeleton" style={{ height: 16, width: '80%' }} /></td>
                     ))}
                   </tr>
                 ))
               ) : paginated.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="empty">
+                  <td colSpan={10} className="empty">
                     No trades found. Import a CSV to get started.
                   </td>
                 </tr>
               ) : (
                 paginated.map(trade => (
                   <TradeRow
-                    key={trade.id}
+                    key={`${trade.id}-${rowsVersion}`}
                     trade={trade}
                     openTime={getOpenTime(trade)}
                     onOpenDetail={(t) => onOpenDetail(t, paginated)}
                     customSetups={customSetups}
                     onCustomSetupsChanged={reloadCustomSetups}
-                    onTradeDeleted={load}
+                    accounts={accounts}
+                    onChanged={afterRowAction}
                   />
                 ))
               )}
@@ -255,6 +292,10 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
           )}
         </div>
       </section>
+
+      {tagging && (
+        <TagSheet filters={filters} count={loading ? null : trades.length} onApplied={afterTagging} onClose={() => setTagging(false)} />
+      )}
     </div>
   );
 }

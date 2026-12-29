@@ -24,7 +24,9 @@ These decide most review questions, so they are worth knowing before you start:
 
 Requirements: Python 3.11+ and Node.js 18+ (CI uses Node 24).
 
-On Windows, run `setup.bat` once and `launch.bat` to start. By hand:
+Run `setup.bat` once and `launch.bat` to start (on Mac/Linux: `bash setup.sh` and `bash launch.sh`).
+Docker (`docker compose up -d`) is for running the app, not for working on it: it needs a rebuild after
+every change. By hand:
 
 ```bash
 python -m venv .venv
@@ -95,6 +97,17 @@ you use to download it. Until then, the generic template on the Import page work
 - Database changes must keep existing databases working: new tables and columns are added on start,
   and nothing a user already has is rewritten or dropped.
 - Never include `.env` files, API keys, databases or broker statements.
+
+## Releases and the version number
+
+The `VERSION` file at the repo root is the single source of truth for the app version. The backend
+reads it, sends it as the User-Agent of the once-a-day update check, and compares it with the latest
+GitHub release to decide whether to show the update notice.
+
+To cut a release: bump `VERSION` (for example `1.5.0` to `1.6.0`) in the pull request that finishes
+the release, merge it, then tag that commit `v` plus the same number (`v1.6.0`) and publish the GitHub
+release from the tag. If the tag and `VERSION` disagree, users on the new release are told to update
+to the version they already have, or never hear about it.
 
 ## Code style
 

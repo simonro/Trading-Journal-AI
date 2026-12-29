@@ -48,6 +48,12 @@
   --cal-pos: #203630;
   --cal-neg: #392730;
 
+  /* ---- Order levels on the trade chart and Timeline (Edge Trader sync) ----
+     Stop is the caution colour; target needs its own hue because the V3 theme
+     makes --accent-line amber too. Neither is red or green. */
+  --level-stop: var(--caution);
+  --level-target: #8FA9FF;
+
   /* ---- Type ---- */
   --font-body: 'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
   --font-display: 'Segoe UI Variable Display', 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
@@ -231,6 +237,11 @@ summary:focus-visible {
   border-radius: var(--radius-md);
 }
 .app-brand img { height: 46px; width: auto; display: block; }
+.app-brand-alt { flex-direction: column; align-items: center; gap: 2px; height: 46px; justify-content: center; }
+.app-brand-word {
+  font-family: var(--font-display); font-weight: 600; font-size: 11px; line-height: 1;
+  color: var(--text-primary); white-space: nowrap;
+}
 
 .app-nav {
   grid-area: nav;
@@ -295,6 +306,8 @@ summary:focus-visible {
 @media (max-width: 720px) {
   .app-header-inner { padding: var(--space-2) var(--space-4) 0; column-gap: var(--space-3); }
   .app-brand img { height: 38px; }
+  .app-brand-alt { height: 38px; }
+  .app-brand-alt svg { width: 28px; height: 25px; }
   .app-nav { gap: 0; }
   .app-nav-item { padding: 0 10px; font-size: 14px; }
 }
@@ -345,6 +358,40 @@ summary:focus-visible {
   color: var(--text-tertiary);
 }
 .acct-menu-sep { height: 1px; background: var(--divider-soft); margin: var(--space-1) 0; }
+.acct-menu-hint {
+  padding: 0 var(--space-3) var(--space-2);
+  font-size: var(--fs-caption);
+  color: var(--text-faint);
+}
+/* Several accounts selected: their dots overlap in the trigger */
+.acct-dots { display: inline-flex; flex-shrink: 0; }
+.acct-dots .acct-dot + .acct-dot { margin-left: -3px; box-shadow: 0 0 0 2px var(--surface-control); }
+.acct-row { padding-left: var(--space-3); }
+.acct-row .dropdown-item { padding-left: var(--space-2); }
+.acct-check { width: 16px; height: 16px; margin: 0; flex-shrink: 0; cursor: pointer; }
+.acct-check:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+
+/* Delete account confirmation */
+.modal.acct-delete { width: 460px; }
+.acct-delete-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-3);
+  font-size: var(--fs-section);
+  color: var(--text-primary);
+}
+.acct-delete-title .acct-dot { width: 10px; height: 10px; }
+.acct-delete-body p { margin: 0 0 var(--space-3); color: var(--text-secondary); line-height: 1.55; }
+.acct-delete-body strong { color: var(--text-primary); font-weight: 600; }
+.acct-delete-body .acct-delete-note { font-size: var(--fs-small); color: var(--text-tertiary); }
+.acct-delete-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+}
 
 /* Dropdown menu items (account menu, date presets) */
 .dropdown-item {
@@ -715,8 +762,10 @@ summary:focus-visible {
   position: relative;
   overflow-x: auto;
   background:
-    linear-gradient(to right, var(--surface-panel) 30%, var(--panel-fade)) left center,
-    linear-gradient(to left, var(--surface-panel) 30%, var(--panel-fade)) right center,
+    /* the covers hide the edge shadows until there is something to scroll; they must match
+       whatever is behind the table (V3 makes cards transparent, see --scroll-cover in v3.css) */
+    linear-gradient(to right, var(--scroll-cover, var(--surface-panel)) 30%, var(--scroll-cover-fade, var(--panel-fade))) left center,
+    linear-gradient(to left, var(--scroll-cover, var(--surface-panel)) 30%, var(--scroll-cover-fade, var(--panel-fade))) right center,
     radial-gradient(farthest-side at 0 50%, var(--edge-shadow), transparent) left center,
     radial-gradient(farthest-side at 100% 50%, var(--edge-shadow), transparent) right center;
   background-repeat: no-repeat;
@@ -991,6 +1040,210 @@ button.month-card:active { transform: translateY(1px); }
 .brain-suggestion:hover { border-color: var(--divider); }
 
 /* ============================================================
+   Edge Trader Sync: trade timeline, chart overlays, day note
+   Stop marks use --level-stop and target marks --level-target,
+   the same pair as the chart's history lines. Never red/green:
+   those mean result.
+   ============================================================ */
+
+/* Trade timeline: time | rail mark | what happened | where it came from */
+.tl-list { list-style: none; }
+.tl-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 66px 14px minmax(0, 1fr) auto;
+  column-gap: var(--space-2);
+  align-items: start;
+  padding: 5px 0;
+}
+.tl-row::before {
+  content: '';
+  position: absolute;
+  left: calc(66px + var(--space-2) + 6px);
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--divider-strong);
+}
+.tl-row:first-child::before { top: 15px; }
+.tl-row:last-child::before { bottom: auto; height: 15px; }
+.tl-row:only-child::before { display: none; }
+.tl-time { font-size: var(--fs-small); line-height: 20px; color: var(--text-secondary); white-space: nowrap; }
+.tl-mark {
+  position: relative;
+  z-index: 1;
+  width: 9px;
+  height: 9px;
+  margin: 6px auto 0;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  box-shadow: 0 0 0 3px var(--surface-panel);
+}
+.tl-stop .tl-mark { border-radius: 1px; background: var(--level-stop); transform: rotate(45deg); width: 8px; height: 8px; }
+.tl-target .tl-mark { background: var(--surface-panel); border: 2px solid var(--level-target); }
+.tl-note .tl-mark { background: var(--text-primary); }
+.tl-fill .tl-mark { background: var(--text-secondary); }
+.tl-stop.tl-cancelled .tl-mark { background: var(--surface-panel); border: 1.5px solid var(--level-stop); }
+.tl-target.tl-cancelled .tl-mark { border-style: dotted; }
+.tl-body { min-width: 0; }
+.tl-title { font-size: 14px; line-height: 20px; color: var(--text-primary); overflow-wrap: anywhere; }
+.tl-cancelled .tl-title { color: var(--text-secondary); }
+.tl-note .tl-title { font-size: var(--fs-small); color: var(--text-secondary); }
+.tl-detail { font-size: var(--fs-small); line-height: 1.45; color: var(--text-secondary); overflow-wrap: anywhere; }
+.tl-note-text {
+  margin-top: 2px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tl-origin { font-size: var(--fs-caption); line-height: 20px; color: var(--text-tertiary); white-space: nowrap; }
+.tl-empty {
+  padding: var(--space-3) var(--space-4);
+  border: 1px dashed var(--divider);
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+/* Rows linked to the chart: a hit area that bleeds past the text, rail kept in place */
+.tl-linked {
+  margin: 0 calc(-1 * var(--space-2));
+  padding-left: var(--space-2);
+  padding-right: var(--space-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.tl-linked::before { left: calc(var(--space-2) + 66px + var(--space-2) + 6px); }
+.tl-linked:hover { background: var(--surface-hover); }
+.tl-linked:focus-visible { outline: 2px solid var(--accent-line); outline-offset: -2px; background: var(--surface-hover); }
+.tl-pinned, .tl-pinned:hover { background: var(--surface-selected); }
+@media (max-width: 520px) {
+  .tl-row { grid-template-columns: 62px 14px minmax(0, 1fr); }
+  .tl-row::before { left: calc(62px + var(--space-2) + 6px); }
+  .tl-linked::before { left: calc(var(--space-2) + 62px + var(--space-2) + 6px); }
+  .tl-origin { grid-column: 3; line-height: 16px; }
+}
+
+/* Trade chart: stop/target history legend swatch, note pins over the canvas */
+.swatch-dashed {
+  width: 16px;
+  height: 3px;
+  background: repeating-linear-gradient(90deg, var(--level-target) 0 5px, transparent 5px 8px);
+}
+.chart-caption { margin: 0 0 var(--space-2); font-size: var(--fs-caption); color: var(--text-secondary); }
+/* isolate keeps the chart canvases' own z-index inside, so the pins sit on top */
+.chart-stage { position: relative; isolation: isolate; }
+.chart-notes { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
+.chart-note { position: absolute; top: 0; left: 0; width: 0; height: 100%; }
+.chart-note:hover, .chart-note:focus-within { z-index: 4; }
+.chart-note-guide { position: absolute; top: 30px; bottom: 30px; left: 0; border-left: 1px dashed var(--divider-strong); }
+.chart-note-pin {
+  position: absolute;
+  top: 6px;
+  left: 0;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid var(--divider-strong);
+  border-radius: 11px;
+  background: var(--surface-control);
+  color: var(--text-primary);
+  font-size: 11px;
+  pointer-events: auto;
+}
+.chart-note-pin:hover { background: var(--surface-selected); border-color: var(--accent-line-hover); }
+.chart-note-pin:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+.chart-note-tip {
+  position: absolute;
+  top: 34px;
+  width: max-content;
+  max-width: 300px;
+  padding: var(--space-2) 10px;
+  border: 1px solid var(--divider-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-header);
+  box-shadow: var(--shadow-dropdown);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+.chart-note-tip.tip-mid { left: 0; transform: translateX(-50%); }
+.chart-note-tip.tip-start { left: -11px; }
+.chart-note-tip.tip-end { right: -11px; }
+.chart-note-tip p + p { margin-top: 6px; }
+.chart-note-time { margin-right: 6px; font-size: var(--fs-caption); color: var(--text-secondary); }
+.chart-note:hover .chart-note-tip,
+.chart-note-pin:focus + .chart-note-tip { opacity: 1; }
+
+/* Timeline event pointed out on the chart: guide at its bar, time chip above the axis */
+.chart-hl { position: absolute; top: 0; left: 0; width: 0; height: 100%; z-index: 2; pointer-events: none; }
+.chart-hl-guide { position: absolute; top: 0; bottom: 28px; left: 0; border-left: 1px solid var(--text-secondary); }
+.chart-hl-stop .chart-hl-guide { border-left-color: var(--level-stop); }
+.chart-hl-target .chart-hl-guide { border-left-color: var(--level-target); }
+.chart-hl-time {
+  position: absolute;
+  bottom: 31px;
+  padding: 1px 6px;
+  border: 1px solid var(--divider-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-header);
+  font-size: var(--fs-caption);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.chart-hl-time.hl-mid { left: 0; transform: translateX(-50%); }
+.chart-hl-time.hl-start { left: 0; }
+.chart-hl-time.hl-end { right: 0; }
+
+/* Day note written in Edge Trader (Diary and Day Review) */
+.edge-note { display: flex; align-items: flex-start; gap: var(--space-4); }
+.edge-note-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 76px;
+  height: 56px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-line);
+}
+.edge-note-body { flex: 1; min-width: 0; }
+.edge-note-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-height: 28px; }
+.edge-note-label { font-family: var(--font-display); font-size: var(--fs-body); font-weight: 600; }
+.edge-note-meta { font-size: var(--fs-small); color: var(--text-secondary); }
+.edge-note-actions { margin-left: auto; }
+.edge-note-text {
+  max-width: 75ch;
+  margin-top: var(--space-2);
+  font-size: var(--fs-body);
+  line-height: 1.6;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .edge-note { gap: var(--space-3); }
+  .edge-note-tile { width: 40px; height: 40px; }
+}
+
+/* ============================================================
    Motion preferences
    ============================================================ */
 
@@ -1002,3 +1255,84 @@ button.month-card:active { transform: translateY(1px); }
     scroll-behavior: auto !important;
   }
 }
+
+/* Update notice (components/UpdateBanner.js) */
+.update-banner {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  color: var(--text-primary); font-size: 12.5px; line-height: 1.5;
+  border-left: 2px solid var(--accent-line); background: var(--accent-soft);
+  padding: 8px 12px; margin-bottom: 12px;
+}
+.update-banner a { color: var(--accent-line); }
+.update-banner code { font-family: var(--font-mono); font-size: 11.5px; }
+.update-banner-steps { color: var(--text-secondary); }
+.update-banner-close {
+  background: none; border: 0; color: var(--text-secondary); font-size: 18px; line-height: 1;
+  cursor: pointer; padding: 0 2px;
+}
+.update-banner-close:hover { color: var(--text-primary); }
+
+/* ---------- Settings > Appearance: theme picker ---------- */
+.theme-picker {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-4); margin-top: var(--space-5);
+}
+.theme-card {
+  position: relative; display: flex; flex-direction: column; gap: var(--space-2);
+  padding: var(--space-4); border: 1px solid var(--divider); border-radius: var(--radius-md);
+  background: var(--surface-panel); cursor: pointer;
+}
+.theme-card:hover { border-color: var(--divider-strong); }
+.theme-card.on { border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
+.theme-card input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.theme-card:has(input:focus-visible) { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+.theme-swatches { display: flex; height: 28px; border-radius: var(--radius-sm); overflow: hidden; border: 1px solid var(--divider-soft); }
+.theme-swatches i { flex: 1 1 0; }
+.theme-swatches i:first-child { flex-grow: 2.4; }
+.theme-name { font-weight: 600; color: var(--text-primary); font-size: var(--fs-body); }
+.theme-desc { font-size: var(--fs-small); color: var(--text-secondary); line-height: 1.4; }
+
+/* ---------- Trade View: row actions (move to account, delete) ---------- */
+.trade-actions-cell { width: 44px; text-align: right; padding-left: 0; }
+.trade-actions-btn { color: var(--text-secondary); }
+.trade-actions-btn:hover, .trade-actions-btn[aria-expanded="true"] { color: var(--text-primary); background: var(--surface-hover); }
+.trade-actions-menu {
+  position: fixed; z-index: 950; width: 200px; padding: var(--space-1) 0;
+  background: var(--surface-panel); border: 1px solid var(--divider);
+  border-radius: var(--radius-md); box-shadow: var(--shadow-dropdown);
+}
+.trade-actions-menu button {
+  display: flex; align-items: center; gap: var(--space-2); width: 100%;
+  padding: var(--space-2) var(--space-3); background: none; border: 0; text-align: left;
+  font-size: var(--fs-small); color: var(--text-primary);
+}
+.trade-actions-menu button:hover, .trade-actions-menu button:focus-visible { background: var(--surface-hover); outline: none; }
+.trade-actions-menu button:focus-visible { box-shadow: inset 2px 0 0 var(--accent-line); }
+.trade-actions-menu button.danger { color: var(--result-neg); }
+.trade-action-dialog { width: 460px; text-align: left; white-space: normal; cursor: auto; }
+.trade-action-text { margin: var(--space-3) 0 var(--space-4); color: var(--text-primary); line-height: 1.5; }
+.trade-action-hint { margin: var(--space-3) 0; font-size: var(--fs-small); color: var(--text-secondary); line-height: 1.5; }
+.trade-action-buttons { display: flex; justify-content: flex-end; gap: var(--space-2); margin-top: var(--space-5); }
+/* the table takes focus after a delete; show it only for keyboard users */
+.trades-panel:focus { outline: none; }
+.trades-panel:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+
+/* Tag in bulk (Trade View): download a sheet, label it, preview, apply */
+.tag-sheet { width: 680px; }
+.tag-sheet:focus { outline: none; }
+.tag-steps { margin: var(--space-4) 0 0; padding: 0; list-style: none; counter-reset: tag-step; display: grid; gap: var(--space-5); }
+.tag-steps > li { counter-increment: tag-step; display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: var(--space-1) var(--space-2); }
+.tag-steps > li::before { content: counter(tag-step) "."; grid-row: 1 / span 3; font-weight: 600; color: var(--text-secondary); }
+.tag-steps h3 { margin: 0; font-size: var(--fs-body, 15px); font-weight: 600; color: var(--text-primary); }
+.tag-steps p, .tag-sheet-note { margin: 0; max-width: 68ch; font-size: var(--fs-small); line-height: 1.5; color: var(--text-secondary); }
+.tag-steps .btn { justify-self: start; margin-top: var(--space-2); }
+.tag-sheet-summary { margin: var(--space-3) 0 var(--space-2); font-size: 16px; color: var(--text-primary); }
+.tag-sheet-summary:focus { outline: none; }
+.tag-sheet h3.tag-sheet-head { margin: var(--space-5) 0 var(--space-2); font-size: var(--fs-small); font-weight: 600; color: var(--text-primary); }
+.tag-sheet-list { margin: 0; padding: 0; list-style: none; font-size: var(--fs-small); line-height: 1.6; color: var(--text-secondary); overflow-wrap: anywhere; }
+.tag-sheet-list strong { font-weight: 600; color: var(--text-primary); }
+.tag-sheet-scroll { max-height: 240px; overflow: auto; border: 1px solid var(--divider); border-radius: var(--radius-md); }
+.tag-sheet-scroll table { font-size: var(--fs-small); }
+.tag-sheet-scroll td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.tag-sheet-scroll td:first-child { white-space: nowrap; }
+.tag-sheet-scroll:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }

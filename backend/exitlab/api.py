@@ -142,19 +142,48 @@ def fetch_bars(body: BarsRequest, conn=Depends(connection)):
     return result
 
 
+class LoadMissingRequest(StrictModel):
+    account_id: int = Field(gt=0)
+
+
+def _open_db():
+    from database import get_db
+    return get_db()
+
+
+@router.post("/bars/load-missing", status_code=202)
+def load_missing(body: LoadMissingRequest, conn=Depends(connection)):
+    from . import autoload
+    try:
+        started = autoload.start(conn, body.account_id, _open_db)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if started is None:
+        raise HTTPException(409, "Prices are already loading. Wait for that job to finish")
+    return started
+
+
+@router.get("/bars/load-missing/status")
+def load_missing_status():
+    from . import autoload
+    return autoload.status()
+
+
 @router.post("/trades/{trade_id}/stops", status_code=201)
 def stop(trade_id: int, body: StopRequest, conn=Depends(connection)):
-    row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="trade_not_found")
-    try:
-        parsed = from_row(row, body.price)
-    except (ValueError, TypeError, KeyError):
-        parsed = None  # The journal stop is editable for structurally excluded trades too.
-    if parsed and parsed.direction * (parsed.entry - body.price) < 0.02 - 1e-9:
-        raise HTTPException(422, "Enter a stop on the loss side, at least two cents from entry.")
-    save_stop(conn, row, body.price)
-    return {"trade_id": trade_id, "stop_loss": body.price}
+    from trade_store import IMPORT_LOCK
+    with IMPORT_LOCK:
+        row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="trade_not_found")
+        try:
+            parsed = from_row(row, body.price)
+        except (ValueError, TypeError, KeyError):
+            parsed = None  # The journal stop is editable for structurally excluded trades too.
+        if parsed and parsed.direction * (parsed.entry - body.price) < 0.02 - 1e-9:
+            raise HTTPException(422, "Enter a stop on the loss side, at least two cents from entry.")
+        save_stop(conn, row, body.price)
+        return {"trade_id": trade_id, "stop_loss": body.price}
 
 
 @router.post("/excursions/recompute")

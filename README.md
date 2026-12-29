@@ -3,6 +3,7 @@
 [![CI](https://github.com/simonro/Trading-Journal-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/simonro/Trading-Journal-AI/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/simonro/Trading-Journal-AI)](https://github.com/simonro/Trading-Journal-AI/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Watch on YouTube](https://img.shields.io/badge/Watch%20on-YouTube-FF0000?logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=rsNizd9niG4)
 
 A trading journal that runs on your own machine. Import your broker's CSV and it rebuilds your
 round-trip trades, tracks the numbers that matter (win rate, profit factor, expectancy, drawdown,
@@ -13,15 +14,28 @@ your days on process.
 - **The numbers are not AI.** Trade grouping, P&L, fees and statistics are plain code with tests.
   AI is an optional coaching layer on top.
 - **Stocks, options and futures**, with partial fills, scale-ins and shorts grouped automatically.
-- **Thinkorswim and Interactive Brokers** importers, plus a template for any other broker.
+- **Thinkorswim and Interactive Brokers** importers, seven more in beta (Tradovate, NinjaTrader,
+  TopstepX, Webull, tastytrade, TradeStation, Power E*TRADE), and a template for any other broker.
+- **Four looks**: Original, Minimal, Natural and Pro terminal, picked in Settings.
+- **One-command install**: `docker compose up -d`, or a setup script on Windows, Mac and Linux.
 - **Free and MIT licensed.** No paid tier.
 
-**[Quick start](#quick-start)** · **[Watch the walkthrough](https://www.youtube.com/watch?v=LTR4HOfS_hc)** · **[Releases](https://github.com/simonro/Trading-Journal-AI/releases)** · **[Privacy](#privacy-and-your-data)**
+**[Quick start](#quick-start)** · **[Watch the walkthrough](https://www.youtube.com/watch?v=rsNizd9niG4)** · **[Releases](https://github.com/simonro/Trading-Journal-AI/releases)** · **[Privacy](#privacy-and-your-data)**
 
 **What this is not:** Not financial advice. Not a signal service. Every screenshot below is the
 synthetic demo seed, not anyone's real trades.
 
 ![The dashboard: net P&L over a live equity curve, every session as one strip, measures against your goals, and the month beside your recent trades](docs/screenshot-dashboard.png)
+
+## Watch the walkthrough
+
+[![Watch on YouTube](https://img.shields.io/badge/Watch%20on%20YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=rsNizd9niG4)
+
+[![Watch: Better Than TradeZella? The Free AI Trading Journal I Built](docs/walkthrough-video.jpg)](https://www.youtube.com/watch?v=rsNizd9niG4)
+
+A tour of the current version: the Dashboard, Trade View, Day Review, Leaks and Exit Lab, on a
+demo account with synthetic trades. The install and update prompts for Claude Code or Codex are in
+the video description, ready to paste.
 
 ## Exit Lab
 
@@ -50,13 +64,16 @@ The rules it plays by:
 
 **Prices.** Exit Lab needs historical minute bars from Alpaca. Add `APCA_API_KEY_ID` and
 `APCA_API_SECRET_KEY` to `backend/.env` (a free Alpaca account works: it serves SIP history
-older than 15 minutes), then press **Load prices** in Exit Lab. Prices are cached in your
-database; a calculation never downloads anything by itself.
+older than 15 minutes), then press **Load missing prices** in Exit Lab. One background job
+fetches every session and warm-up window your trades are missing, with a progress bar and a
+plain list of any that failed. Opening a trade's Exits tab also loads that trade's missing
+prices once; its **Load prices** link is the retry. Prices are cached in your database; a
+calculation never downloads anything by itself.
 
 **Try it on synthetic trades.** The demo builds its own database,
 `backend/exitlab_demo.db`, labeled **Synthetic trades, historical market prices**: generated
 trades on real historical minute prices for SPY, QQQ and NVDA. Your journal database is
-not opened. After `setup.bat` and your Alpaca keys, double-click
+not opened. After `setup.bat` (a local install, not Docker) and your Alpaca keys, double-click
 `scripts\launch_exitlab_demo.bat`, then open http://localhost:3020 and choose the
 "Exit Lab demo" account. The first run takes about two minutes to download the prices.
 By hand on any OS, with the virtualenv active:
@@ -77,6 +94,75 @@ On Windows `cmd`, set the variables first: `set DATABASE_PATH=exitlab_demo.db` i
 and `set PORT=3020` plus `set REACT_APP_API_URL=http://localhost:8020` in terminal 2.
 The [Exit Lab guide](docs/README.md) and the [engine notes](backend/exitlab/README.md)
 cover eligibility, fill order and the API.
+
+## Leak Finder
+
+Reports > Leaks ranks the groups of your trades that cost you money, using only what you knew
+when you entered, so every leak is something you could have skipped. It describes your history;
+it does not predict future results.
+
+- **A leak** is a group of at least 20 trades sharing one thing known at entry (entry window, trade
+  number of the day, losses just before, minutes since the last loss, how the day stood, size against
+  your usual for that account and ticker, instrument, side, weekday, playbook setup, and the diary
+  fields: strategy, source, emotion) whose net is below zero. Size is the first entry only, so a
+  later add does not count. Sequence features count every entry of the day, breakeven and open
+  trades included, and only trades fully closed before this one was entered.
+- **Up to three leaks**, picked greedily: worst first, its trades removed, the rest recomputed. The
+  headline total never counts a trade twice, and sits beside your net without the leaks.
+- **Confidence** is a Welch t against the rest of the same dimension: 2+ solid, 1-2 likely, under 1
+  could be noise.
+- **New in the last 30 days**: groups of 10+ trades losing over the last 30 days of the range but not
+  over the whole range. **What is working**: the two groups that beat the rest by the most, one per
+  dimension.
+- **Trade management and costs.** Hold time, scaling out and mistake tags (logged after the trade,
+  mostly about what happened in it) are shown beside the leaks and never ranked as one. Hold time
+  runs from the first entry to the last exit across days. Commissions and fees are broken down by
+  instrument.
+- **Show N trades** lists the trades behind a finding; a row opens the trade and Back returns to Leaks.
+
+The rules are plain code in `backend/leaks.py` (pure functions, tested in
+`backend/tests/test_leaks.py`), and `/api/leaks` loads the same trades as `/api/reports` (net P&L not
+zero, same account and date filters), so the two reconcile. With an Anthropic key,
+`/api/leaks/explain` asks Claude for one sentence per finding from the numbers only, cached in the
+`leak_explanations` table under a hash of those numbers, so it reruns only when they change. Without
+a key the tab keeps its plain template sentences.
+
+## Sync from Edge Trader for Schwab
+
+[Edge Trader for Schwab](https://github.com/simonro/edge-trader-for-schwab) is a separate free app for
+placing and managing Schwab orders. It can send its side of your trading day to this journal: your
+Schwab fills, the strategy, source, tags, emotion, mistakes and reasons you picked for each trade, the
+notes you wrote during it, its stop and target changes, and your day note.
+
+- **Opt-in and click-only.** Nothing happens until you set the journal's address in Edge Trader and
+  press **Sync**. Sync first shows a preview of exactly what would change (new trades, fills already in
+  the journal, fields that would be written or that conflict with your edits). Nothing is written until
+  you press **Apply** on that preview.
+- **Backed up first, all or nothing.** Apply copies your database into a `sync-backups` folder next to
+  it (the last 10 are kept), then writes everything in one transaction. If the journal changed after
+  the preview, Apply is refused and you get a fresh preview instead.
+- **Your journal edits win.** A field you changed or cleared in the journal is never overwritten; the
+  preview lists it as a conflict. A tag or a day note you removed here stays removed (a day note
+  comes back only if you edit it again in Edge Trader).
+- **No duplicates.** Fills already in the journal, from an earlier sync or a Thinkorswim statement
+  import, are recognised and not added again, whichever comes first. Each instrument (stocks, options,
+  futures) goes to the journal account you pick, and the preview lets you send one trade elsewhere.
+  Two option legs filled together become one vertical at the net price, as in a statement import.
+- **What you see.** Trade Details gets a **Timeline** of the trade's stops, targets and notes (point at
+  an event to see it on the chart, click to keep it there), stock charts draw the stop and target
+  history, and the Diary and Day Review show your Edge Trader day note.
+
+**Point Edge Trader at the journal.** In Edge Trader's Journal settings, set the address to
+`http://127.0.0.1:8010` (the same for the setup-script and Docker installs; use your own port if you
+changed `JOURNAL_API_PORT`) and pick a journal account for each instrument. Edge Trader's own server
+sends the sync, not your browser, so no CORS or network settings change: the journal keeps listening on
+this computer only. For the same reason the journal refuses a sync request that comes from a web page
+(one that carries an `Origin` header), even a page served from this computer.
+
+The endpoint is `POST /api/sync/edge-trader` (`dry_run: true` returns the preview and a `state_token`;
+Apply sends the same request with `dry_run: false` and that token), with `GET /api/sync/info` for the
+version check. The code is `backend/edge_sync.py` and `backend/schwab_adapter.py`, tested in
+`backend/tests/test_edge_sync.py`.
 
 ## Privacy and your data
 
@@ -101,12 +187,37 @@ Some features use third-party APIs and are completely optional.
 
 When you use AI analysis or the Brain assistant, the information required to answer your request may be sent to Anthropic's API. This can include trade information, journal context, or images you explicitly ask the AI to analyze.
 
+With a key set, opening Reports > Leaks sends each finding's group name and totals (trade count, net, per-trade average, win rate) to write its one-sentence explanation. Individual trades and trade ids are not sent.
+
 The core journal, trade reconstruction, P&L calculations, reports, and statistics do not require Claude.
 
 **Market data (Alpaca)**
 
-If you add Alpaca keys, the trade chart and Exit Lab's **Load prices** ask Alpaca for price bars:
+If you add Alpaca keys, the trade chart and Exit Lab's **Load missing prices** and **Load prices** ask Alpaca for price bars:
 the ticker (plus SPY for Exit Lab) and the date range, nothing about your trades or account.
+
+**Update check (GitHub)**
+
+When the backend starts, it asks GitHub's public releases page whether a newer version exists, at
+most once a day (the answer is cached in `backend/update_check.json`, or in the data volume under Docker). That is one anonymous request
+to `api.github.com`: GitHub sees your IP address and the app version, nothing about your trades,
+keys or settings. If a newer release exists you get a notice in the app and a line in the backend
+window; nothing is ever downloaded or installed for you. Offline, it stays silent. Turn it off with
+`UPDATE_CHECK=0` in `backend/.env`.
+
+**Edge Trader for Schwab sync (only if you use it)**
+
+A sync goes from Edge Trader, running on your computer, to the journal, also on your computer. With
+an Anthropic key set, Apply then asks Claude for short feedback on the trades that got new picks or
+notes, and fills blank fields (reasons, mistakes, emotion) only where your notes support them. For that,
+those trades' fills, stop and target events, your notes and the fields you filled in are sent to
+Anthropic's API. Without a key, the sync contacts nothing outside your computer.
+
+**Docker (only if you use it)**
+
+`docker compose up` downloads the official Python, Node and nginx base images from Docker Hub the
+first time, like any Docker build. Nothing about you or your trades is sent; your data stays in a
+volume on your computer.
 
 ### API keys
 
@@ -135,11 +246,15 @@ Trade reconstruction, P&L, commissions, statistics, and other core trading calcu
   the month beside your recent trades and open positions, and a tabbed breakdown by time of day,
   day of week and strategy
 - **Exit Lab**: replays your stock trades on minute prices to compare alternative exits in R and dollars, per trade and across all trades
-- **Trade View**: every trade with executions, playbook setup tags, MFE/MAE and exit efficiency, its AI analysis and an intraday chart with your fills on it
+- **Trade View**: every trade with executions, playbook setup tags, MFE/MAE and exit efficiency, its AI analysis and an intraday chart with your fills on it. The gear on each row moves a trade to another account (its notes and tags go with it) or deletes it.
+  **Tag in bulk** labels many trades at once from a spreadsheet (see [Tag trades in bulk](#tag-trades-in-bulk))
+- **Accounts**: tick several accounts in the header menu to see them together, or delete an account (the database is backed up first)
 - **Reports**: breakdowns by day of week, time of day, hold time, setup, grade, symbol, side, emotion,
   plus a Sources & Tags tab that scores where your ideas come from. One switch flips the whole page
   between bars and full numeric tables, and rows under ten trades are marked thin so a one-trade
-  strategy at 100% cannot sit at the top
+  strategy at 100% cannot sit at the top. A Leaks tab ranks what costs you money
+  (see [Leak Finder](#leak-finder))
+- **Edge Trader sync**: fills, picks, notes, stop and target changes and a day note from Edge Trader for Schwab, on your click (see [Sync from Edge Trader for Schwab](#sync-from-edge-trader-for-schwab))
 - **Diary**: upload handwritten notes, screenshots, or typed text; Claude extracts strategy, stops, R-multiples, emotional state, and mistakes, and matches them to your actual trades
 - **Day Review**: the session drawn as one picture, running P&L from the open to the close with every
   trade marked where you entered it, plus an AI coaching report graded on process rather than P&L.
@@ -147,8 +262,11 @@ Trade reconstruction, P&L, commissions, statistics, and other core trading calcu
 - **Brain**: a chat that answers questions against your full trading history
 - **Settings**: the name library. Strategies, sources and tags in one place, with rename, merge and
   delete. Merging rewrites every trade that used the old name and remembers it, so the next diary
-  analysis that produces the duplicate saves it under the name you kept
-- **Import**: Thinkorswim account statement CSV and Interactive Brokers (IBKR) Activity Statement CSV, with a broker dropdown (auto-detect by default). Any other broker imports through a generic CSV template, one row per fill
+  analysis that produces the duplicate saves it under the name you kept. Appearance picks one of
+  four themes (colors, fonts and chart style only; every page keeps the same layout), saved in your
+  browser
+- **Import**: Thinkorswim account statement CSV and Interactive Brokers (IBKR) Activity Statement CSV, with a broker dropdown (auto-detect by default). Tradovate, NinjaTrader, TopstepX, Webull, tastytrade, TradeStation and Power E*TRADE exports import in beta (see [Beta broker importers](#beta-broker-importers)). Any other broker imports through a generic CSV template, one row per fill. Thinkorswim option
+  spreads: a vertical is one trade at its net price, while calendar, diagonal and custom orders keep every leg
 
 ## Screenshots
 
@@ -182,24 +300,68 @@ or delete one and reassign its trades.
 
 ![Settings: the strategy, source and tag library with rename, merge and delete](docs/screenshot-settings.png)
 
-## Watch the walkthrough
+**Themes.** Settings > Appearance switches the whole app between four looks: Original, Minimal,
+Natural and Pro terminal. Only colors, fonts and chart style change; every page keeps its layout.
 
-[![Watch: I built my own AI trading journal and stopped paying monthly](docs/video-thumbnail.png)](https://www.youtube.com/watch?v=LTR4HOfS_hc)
-
-A full tour of the app, an install from an empty folder, and three prompts that change it while
-the camera is running. Every prompt used in the video is in the video description, ready to paste.
+![The dashboard in the four themes: Original, Minimal, Natural and Pro terminal](docs/screenshot-themes.png)
 
 ## Quick start
 
-Requirements: [Python 3.11+](https://www.python.org/downloads/) and [Node.js 18+](https://nodejs.org/) (the current LTS is recommended).
+Pick one. Every install starts on http://localhost:3010.
 
-**Windows, two steps:** download or clone the repo, then double-click
+### Option 1: Docker, one command
 
-1. `setup.bat`, once. It creates the Python environment, installs everything and creates
-   `backend\.env` for your optional keys.
-2. `launch.bat`, every time. Then open http://localhost:3010
+Needs [Git](https://git-scm.com/downloads) and [Docker Desktop](https://www.docker.com/products/docker-desktop/)
+(Windows, Mac), or on Linux Docker Engine with the
+[Compose plugin](https://docs.docker.com/compose/install/linux/) 2.24 or newer (`docker compose version`).
+No Python or Node on your machine.
 
-**Manual setup (Mac, Linux, or if you prefer):**
+```bash
+git clone https://github.com/simonro/Trading-Journal-AI.git
+cd Trading-Journal-AI
+docker compose up -d
+```
+
+Open http://localhost:3010. The first start builds the app, which takes a few minutes; later starts
+take seconds. It keeps running in the background and comes back after a reboot whenever Docker is
+running. Stop it with `docker compose down`.
+
+- **Your trades** live in the `journal-data` Docker volume, not in the folder, so updating or
+  deleting the folder never touches them. Only `docker compose down -v` deletes the volume, and
+  with it your journal.
+- **API keys** (optional): copy `.env.example` to `backend/.env`, fill in the keys, then run
+  `docker compose up -d` again.
+- **Backup**: stop the backend so SQLite finishes writing, copy the whole data folder (database and
+  uploaded diary images), then start it again:
+
+  ```bash
+  docker compose stop backend
+  docker compose cp backend:/data ./journal-backup
+  docker compose start backend
+  ```
+- **Other ports**: set `JOURNAL_PORT` (frontend) and `JOURNAL_API_PORT` (backend) before
+  `docker compose up -d --build`. The backend address is built into the frontend, so a port change
+  needs the `--build`.
+- Both ports listen on `127.0.0.1` only. The journal has no login, so other machines cannot reach it.
+
+Docker is the easy way to run the journal. If you want to change the code with Claude Code (see
+[Make it yours](#make-it-yours-with-claude-code)), use option 2: edits show up instantly there,
+while Docker needs a rebuild after each change.
+
+### Option 2: setup script (Windows, Mac, Linux)
+
+Needs [Python 3.11+](https://www.python.org/downloads/) and [Node.js 18+](https://nodejs.org/) (the
+current LTS is recommended). Download or clone the repo, then:
+
+| | Windows | Mac and Linux |
+|---|---|---|
+| Once | double-click `setup.bat` | `bash setup.sh` |
+| Every time | double-click `launch.bat` | `bash launch.sh` (Ctrl+C stops it) |
+
+Setup creates the Python environment in `.venv`, installs everything and creates `backend/.env` for
+your optional keys. Running it again is safe. Then open http://localhost:3010.
+
+**By hand, if you prefer:**
 
 ```bash
 # 1. Python environment + backend dependencies
@@ -211,12 +373,11 @@ pip install -r backend/requirements.txt
 cd frontend
 npm ci
 cd ..
-
-# 3. Run both (Windows; launch.bat picks up .venv automatically)
-launch.bat
 ```
 
-`launch.bat` starts the FastAPI backend on http://localhost:8010 and the React frontend on http://localhost:3010. On Mac/Linux run them manually: `python -m uvicorn main:app --reload --port 8010` from `backend/`, and `PORT=3010 npm start` from `frontend/`.
+Then start the FastAPI backend on port 8010 from `backend/` with
+`python -m uvicorn main:app --reload --port 8010`, and the React frontend on port 3010 from
+`frontend/` with `HOST=localhost PORT=3010 npm start` (on Windows: `set HOST=localhost&& set PORT=3010&& npm start`).
 
 To run them on other ports, tell each side about the other: `REACT_APP_API_URL` for the frontend,
 and, only if the frontend is not on localhost, `FRONTEND_ORIGINS` (comma separated) for the
@@ -227,37 +388,112 @@ then import your broker's statement on the Import page.
 
 ## Updating to a new release
 
+When a newer release is out, the app shows a notice at the top of the page with a link to the
+release notes (how the check works is under [Privacy](#privacy-and-your-data)). It never updates itself;
+you choose when, with the steps below.
+
 Your trades live in `backend/trading_journal.db` and your keys in `backend/.env`. Neither is part of
 a release, so an update never touches them. New tables are created on the first start and nothing
 existing is rewritten.
 
-**If you cloned with git:**
+**Docker:**
 
 ```bash
 git pull
-pip install -r backend/requirements.txt   # only if requirements changed
-cd frontend && npm install && cd ..       # only if package.json changed
-launch.bat
+docker compose up -d --build
+```
+
+Your trades stay in the `journal-data` volume. Copy a backup out first (command in
+[Quick start](#quick-start)) if you have trades you care about.
+
+**If you cloned with git (setup script install):**
+
+```bash
+git pull
+setup.bat          # Mac/Linux: bash setup.sh. Installs whatever changed, safe to repeat
+launch.bat         # Mac/Linux: bash launch.sh
 ```
 
 **If you downloaded the ZIP:** unzip the new version into a new folder, then copy your two files
-across before starting it:
+across before starting it, plus the `uploads` folder if you have uploaded diary images:
 
 ```bash
 copy old-folder\backend\.env               new-folder\backend\.env
 copy old-folder\backend\trading_journal.db new-folder\backend\trading_journal.db
+xcopy /e /i old-folder\backend\uploads     new-folder\backend\uploads
 ```
 
-Then run `npm install` in `frontend/` once and start it with `launch.bat`.
+Then run `setup.bat` (`bash setup.sh` on Mac/Linux) once in the new folder and start it with `launch.bat` (`bash launch.sh`).
 
 Back up `trading_journal.db` first if you have trades you care about. It is a single SQLite file, so
 copying it somewhere safe is the whole backup.
 
 To check what changed, see the [releases page](https://github.com/simonro/Trading-Journal-AI/releases).
 
+**Re-importing a day after an import fix.** An import skips fills that are already stored, so a
+plain re-import leaves old rows as they were. Open the day, delete the affected trades with the gear
+on each trade row (Delete trade; notes and tags on them go too), then import that day's statement again.
+v1.5.2 needs this for Thinkorswim days with option spreads, which earlier versions overstated.
+
+**v1.7.1 fixes how some trades were grouped.** A single fill that flipped your position (long 100,
+then one sell of 200) used to turn the whole sequence into one open trade with no P&L, and so did
+fractional shares that added up to a closed position. New imports are right. Trades already stored
+stay as they were, because a re-import skips fills it already has: to correct a day, delete its
+trades with the gear on each trade row and import that day's statement again. Profit factor now
+uses net P&L on both sides (fees included), and open positions no longer count in win rate or
+expectancy, so both numbers can change slightly.
+
+**v1.6.0 updates the database on first start.** Notes and tags are now kept per account, so two
+accounts with a trade of the same name each keep their own. Existing notes stay on the trades they
+belong to; nothing needs to be re-imported. Back up `trading_journal.db` before the first start, as
+with any update.
+
+## Beta broker importers
+
+Tradovate (Orders), NinjaTrader (Executions), TopstepX (trades), Webull (order history), tastytrade
+(transactions, with expirations and assignments), TradeStation (activity) and Power E*TRADE exports
+have their own importers. They are **beta**: they were built from the brokers' documented column
+layouts and tested on sample files, not yet on many real accounts. Pick the broker on the Import page
+to see where its export lives in the broker's app.
+
+- For the exports whose times carry no zone (all but tastytrade) you pick the timezone the file's
+  times are in; the journal remembers it per account.
+- A file that holds several broker accounts asks which one to import.
+- The Tradovate and Power E*TRADE exports have no commissions, so fees come in as $0.
+- For NinjaTrader, export the grid in the Control Center's **Executions** tab. It is read in the regional
+  format your PC writes (semicolons, decimal commas, dates like 24.12.2026). When no day in the file is
+  after the 12th, a comma-separated file with dates like 05/11/2026 is read month first, and any other
+  day first with a note to check it. The Trades report lists finished trades instead of fills and is
+  not needed.
+
+**Help make them solid:** if a beta importer misreads your file, or your broker's export looks
+different, [open an issue](https://github.com/simonro/Trading-Journal-AI/issues/new) with a sample
+export that has the account numbers and personal details removed (a few days of fills is enough).
+The column readers for Tradovate, NinjaTrader, TopstepX and Webull are based on LuxAlgo's MIT-licensed
+trade-journal importers; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Tag trades in bulk
+
+For labeling a backlog of imported trades, or bringing over tags you already keep in a spreadsheet:
+
+1. In **Trade View**, set the filters you want and click **Tag in bulk**, then **Download**. You get a
+   CSV with one row per trade.
+2. Open it in Google Sheets or Excel and fill in any of `setup`, `strategy`, `source`, `setup_tags`,
+   `execution_tags`, `mistake_tags`, `emotion_tags` and `outcome_tags`. Separate two tags with a
+   semicolon. Leave the other columns as they are: `trade_id`, `ticker` and `date` are required, and
+   they are how the journal finds each trade again. Save it as CSV.
+3. Upload it in the same dialog. A preview lists every change, the names that are new to your
+   journal and any row it cannot match. Nothing is saved until you click **Update**.
+
+A blank cell changes nothing, and tags are only added, never removed. A different setup, strategy or
+source replaces the one on the trade, and the preview shows both. Setups are for stock trades; use
+`strategy` for options and futures. Fills and P&L are never touched. Before each update the database is
+copied to `tag-backups` next to it (the last 10 are kept).
+
 ## Importing from a broker that is not listed
 
-Thinkorswim and Interactive Brokers have dedicated importers. For anything else, use the generic
+Thinkorswim and Interactive Brokers have dedicated importers, and the brokers above have beta ones.
+For anything else, use the generic
 template: one row per fill, which the journal groups into round-trip trades exactly like a broker
 import. On the Import page, open **Broker not listed?** to download it.
 
@@ -306,6 +542,7 @@ Everything is optional; the app runs without any keys and tells you exactly whic
 | `ALPACA_ENV_FILE` | Optional. Path to another `.env` file that holds the Alpaca keys for Exit Lab. When set, Exit Lab reads its keys only from that file. |
 | `ALPACA_DATA_FEED` | Optional, defaults to `iex` (free-tier data). Set to `sip` only if your key has a paid market-data subscription. |
 | `FRONTEND_ORIGINS` | Optional. Any `localhost`/`127.0.0.1` port is already accepted; add comma-separated origins here only for a frontend served from another host. |
+| `UPDATE_CHECK` | Optional. `0` turns off the once-a-day check for a newer release on GitHub. |
 
 ## Make it yours with Claude Code
 
@@ -327,6 +564,7 @@ privately, as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
 Same rules for each one: free, MIT, runs on your own machine, and the build is on the [YouTube channel](https://www.youtube.com/@tapetoedge).
 
+- [Edge Trader for Schwab](https://github.com/simonro/edge-trader-for-schwab): order tickets, live R, break-even and trailing stops on the Schwab API, with an opt-in sync into this journal.
 - [Edge Scanner](https://github.com/simonro/edge-scanner): a real-time intraday stock scanner with a browser dashboard you lay out yourself.
 - [Edge GEX Lab](https://github.com/simonro/Edge-GEX-Lab): a live gamma exposure (GEX) map for SPY, QQQ, SPX, NDX and stocks, with walls, gamma flip and regime.
 - [AI Research Desk](https://github.com/simonro/ai-research-desk): three AI research teams debate one stock into swing and long-term calls.
