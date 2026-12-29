@@ -6,7 +6,7 @@ import { tradesApi, chartApi, edgeSyncApi } from '../api';
 import TradingChart from './TradingChart';
 import TradeExits from './exitlab/TradeExits';
 import TradeTimeline from './TradeTimeline';
-import { etParts, prepareEvents } from './edgeEvents';
+import { etParts, etWallSec, prepareEvents } from './edgeEvents';
 import { DemoLabel } from './exitlab/shared';
 import { PageHeader, KpiStrip, KpiCell, MoneyValue, PanelHead } from './ui';
 import { sideInfo, sideLabel } from '../sideLabel';
@@ -246,24 +246,24 @@ const SCENARIOS = [
   { label: 'End of day', offsetMin: null },
 ];
 
-export function getPriceAt(bars, hhmm) {
+export function getPriceAt(bars, hhmm, date) {
   // The Eastern offset comes from the date: the first bar's UTC hour cannot tell summer from winter.
   const firstET = etParts(bars[0]?.t);
   if (!firstET) return null;
-  const firstD = new Date(bars[0].t);
-  const firstUTCMin = firstD.getUTCHours() * 60 + firstD.getUTCMinutes();
-  const [firstH, firstM] = firstET.time.split(':').map(Number);
+  const etOffset = etWallSec(firstET.date, firstET.time) - Date.parse(bars[0].t) / 1000;
   const [h, m] = hhmm.split(':').map(Number);
-  const scenarioUTCMin = h * 60 + m + firstUTCMin - (firstH * 60 + firstM);
+  // Futures bars start at 18:00 the evening before, so the day counts as well as the time.
+  const scenarioSec = etWallSec(date || firstET.date, '00:00') + (h * 60 + m) * 60 - etOffset;
   for (const bar of bars) {
-    const d = new Date(bar.t);
-    if (d.getUTCHours() * 60 + d.getUTCMinutes() >= scenarioUTCMin) return bar.c;
+    if (Date.parse(bar.t) / 1000 >= scenarioSec) return bar.c;
   }
   return bars[bars.length - 1].c;
 }
 
-function computeWhatIf(bars, stats, trade) {
+export function computeWhatIf(bars, stats, trade) {
   if (!bars.length || !stats.isClosed || !stats.avgExit || !stats.closeTime) return null;
+  // Evening futures fills carry the next session's date, so date plus time is not when they happened.
+  if (trade.instrument_type === 'FUTURE' && stats.closeTime >= '17:00') return null;
   const [exitH, exitM] = stats.closeTime.split(':').map(Number);
   const isStock  = !trade.instrument_type || trade.instrument_type === 'STOCK';
   const sideSign = trade.side === 'LONG' ? 1 : -1;
@@ -276,12 +276,20 @@ function computeWhatIf(bars, stats, trade) {
       const total = exitH * 60 + exitM + offsetMin;
       scenarioHHMM = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
     }
-    const price = getPriceAt(bars, scenarioHHMM);
+    const price = getPriceAt(bars, scenarioHHMM, trade.date);
     if (price == null) return { label, scenarioHHMM, price: null, deltaPnl: null, whatIfPnl: null };
     const deltaPnl  = isStock ? (price - stats.avgExit) * stats.totalQty * sideSign : null;
     const whatIfPnl = deltaPnl != null ? (trade.net_pnl ?? 0) + deltaPnl : null;
     return { label, scenarioHHMM, price, deltaPnl, whatIfPnl };
   });
+}
+
+// Whose prices a futures trade's What If shows. Null for stocks and options.
+export function futuresPriceNote(ticker, instrumentType, chart) {
+  if (instrumentType !== 'FUTURE') return null;
+  return chart.stand_in
+    ? `Prices shown are ${chart.ticker}, an ETF standing in for ${ticker}, not the contract. P&L is not estimated.`
+    : `Prices shown are ${chart.ticker} from Schwab. P&L is not estimated for futures.`;
 }
 
 const EMPTY_EXEC = { action: 'BOT', qty: '', price: '0.00', commission: '0.00', date: '', time: '' };
@@ -369,6 +377,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
 
   // What If
   const [whatIfBars, setWhatIfBars]       = useState(null);
+  const [whatIfNote, setWhatIfNote]       = useState(null);
   const [whatIfLoading, setWhatIfLoading] = useState(false);
 
   // Stats edit
@@ -562,10 +571,10 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
     if (!stats.isClosed) { setWhatIfBars([]); return; }
     setWhatIfLoading(true);
     chartApi.get(trade.ticker, trade.date, '1Min')
-      .then(r => setWhatIfBars(r.data.bars || []))
+      .then(r => { setWhatIfBars(r.data.bars || []); setWhatIfNote(futuresPriceNote(trade.ticker, trade.instrument_type, r.data)); })
       .catch(() => setWhatIfBars([]))
       .finally(() => setWhatIfLoading(false));
-  }, [whatIfBars, trade.ticker, trade.date, stats.isClosed, tab]);
+  }, [whatIfBars, trade.ticker, trade.date, trade.instrument_type, stats.isClosed, tab]);
 
   const pnl = trade.net_pnl ?? 0;
 
@@ -1091,7 +1100,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
                     <div>
                       {!isStock && (
                         <div className="notice accent" style={{ fontSize: 13, marginBottom: 10 }}>
-                          Prices shown are the <strong>underlying stock</strong>. Option P&L depends on delta, theta, and time value, so estimated P&L is not computed.
+                          {whatIfNote || <>Prices shown are the <strong>underlying stock</strong>. Option P&L depends on delta, theta, and time value, so estimated P&L is not computed.</>}
                         </div>
                       )}
                       <div className="text-muted" style={{ marginBottom: 10, fontSize: 13 }}>
@@ -1236,7 +1245,7 @@ export default function TradeDetail({ trade: initialTrade, tradeNavList = [], on
                 </div>
                 {!isStock && (
                   <div className="notice accent" style={{ fontSize: 13, marginBottom: 10 }}>
-                    Prices shown are the underlying stock. Option P&L not estimated.
+                    {whatIfNote || 'Prices shown are the underlying stock. Option P&L not estimated.'}
                   </div>
                 )}
                 <div className="scroll-x" style={{ margin: '0 -24px', padding: '0 12px' }}>

@@ -196,6 +196,9 @@ export default function TradingChart({
     try { localStorage.setItem(TIMEFRAME_STORAGE_KEY, id); } catch { /* private window */ }
   };
   const [warning, setWarning] = useState(null);
+  // Futures only: the bars are the contract's own prices (Schwab), or the ETF that stands in for it.
+  const [contractPrices, setContractPrices] = useState(false);
+  const [standIn, setStandIn] = useState(null);
   const [loading, setLoading] = useState(true);
   const isWide = WIDE_RANGE_TFS.has(timeframe);
   const [visible, setVisible] = useState(DEFAULT_VISIBLE);
@@ -255,9 +258,14 @@ export default function TradingChart({
     }
 
     const isInitialLoad = isInitialFetchRef.current;
-    if (isInitialLoad) { setLoading(true); setBars([]); setWarning(null); }
+    if (isInitialLoad) { setLoading(true); setBars([]); setWarning(null); setStandIn(null); }
     chartApi.get(ticker, date, timeframe, daysBack)
-      .then(r => { setBars(r.data.bars || []); setWarning(r.data.warning || null); })
+      .then(r => {
+        setBars(r.data.bars || []);
+        setWarning(r.data.warning || null);
+        setContractPrices(r.data.source === 'schwab');
+        setStandIn(r.data.stand_in ? r.data.ticker : null);
+      })
       .catch(() => { if (isInitialLoad) setWarning('Failed to load chart data'); })
       .finally(() => {
         if (isInitialLoad) setLoading(false);
@@ -450,12 +458,13 @@ export default function TradingChart({
     // ── Edge Trader: stop and target over time, and notes ───────────────
     // Same intraday-only rule as the fill markers. Stop and target prices are the
     // traded instrument's, so they are drawn only where the chart shows that
-    // instrument (stocks), not an option's or future's underlying.
+    // instrument (stocks, and futures at the contract's own prices), not an
+    // option's underlying or the ETF standing in for a future.
     const times = candleData.map(c => c.time);
     let notes = [];
     const nextOverlay = { ...NO_OVERLAY };
     if (!isWide && times.length && events.length) {
-      const stockLike = !instrumentType || instrumentType === 'STOCK';
+      const stockLike = !instrumentType || instrumentType === 'STOCK' || contractPrices;
       if (stockLike) {
         const entryQty = entryFills.reduce((s, f) => s + (f.qty || 0), 0);
         const exitQty = exitFills.reduce((s, f) => s + (f.qty || 0), 0);
@@ -500,10 +509,10 @@ export default function TradingChart({
     applyLayers(layersRef.current, visibleRef.current);
 
     // ── Timeline highlight ───────────────────────────────────────────────
-    // Price line only where the chart shows the traded instrument (stocks), the
+    // Price line only where the chart shows the traded instrument, the
     // same rule as the stop and target history.
     const hlLevels = levelTheme(T);
-    const hlStockLike = !instrumentType || instrumentType === 'STOCK';
+    const hlStockLike = !instrumentType || instrumentType === 'STOCK' || contractPrices;
     const hlBucketSec = (TF_MINUTES[timeframe] || 5) * 60;
     drawHlLineRef.current = () => {
       const layers = layersRef.current;
@@ -647,7 +656,7 @@ export default function TradingChart({
       chart.remove();
       chartRef.current = null;
     };
-  }, [bars, executions, side, analysis, events, instrumentType, height, loading, date, timeframe, isWide, daysBack]);
+  }, [bars, executions, side, analysis, events, instrumentType, contractPrices, height, loading, date, timeframe, isWide, daysBack]);
 
   useEffect(() => {
     visibleRef.current = visible;
@@ -673,7 +682,7 @@ export default function TradingChart({
         marginBottom: 8, flexWrap: 'wrap', gap: 8,
       }}>
         <h2 className="section-title" style={{ fontSize: 17 }}>
-          {ticker} · {TIMEFRAMES.find(t => t.id === timeframe)?.label} Chart · <span className="num text-muted" style={{ fontWeight: 500 }}>{date}</span>
+          {standIn ? `${standIn} (stand-in for ${ticker})` : ticker} · {TIMEFRAMES.find(t => t.id === timeframe)?.label} Chart · <span className="num text-muted" style={{ fontWeight: 500 }}>{date}</span>
         </h2>
         <div className="seg" role="group" aria-label="Chart timeframe">
           {TIMEFRAMES.map(tf => (
