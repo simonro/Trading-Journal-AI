@@ -1877,6 +1877,11 @@ def parse_broker_csv(content: str, broker: str, account_id: int, conn=None, *,
     key = (broker or 'auto').strip().lower()
     detected = detect_broker(content)
 
+    if not detected and key in ('auto', 'ninjatrader'):
+        report = broker_formats.finished_trades_report(content)
+        if report:
+            raise ValueError(report)
+
     if key == 'auto':
         if not detected:
             raise ValueError(

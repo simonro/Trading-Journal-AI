@@ -44,7 +44,7 @@ const BROKER_HELP = {
   thinkorswim: <>Export from Thinkorswim desktop: <em>Monitor → Account Statement → export icon → Export to File (CSV)</em></>,
   ibkr: <>Export from IBKR Client Portal: <em>Performance &amp; Reports → Statements → Activity → pick the period → Download as CSV</em></>,
   tradovate: <>The Orders export (columns like <em>orderId, B/S, Contract, Filled Qty, Avg Fill Price, Fill Time</em>). Orders with a filled quantity are imported. This export has no commissions, so fees come in as $0.</>,
-  ninjatrader: <>The Executions grid exported to CSV (columns like <em>Instrument, Action, Quantity, Price, Time, Commission, Account</em>).</>,
+  ninjatrader: <>The grid in the Control Center's <em>Executions</em> tab, exported to CSV (columns like <em>Instrument, Action, Quantity, Price, Time, Commission</em>). Semicolons and decimal commas are fine. The Trades report is not needed.</>,
   topstepx: <>The trades export (columns like <em>ContractName, Side, Size, ExecutePrice, FilledAt</em>).</>,
   webull: <>The order history export (columns like <em>Symbol, Side, Status, Filled, Avg Price, Filled Time</em>). Stocks and options.</>,
   tastytrade: <>History, then Transactions, pick the dates and download the CSV (scroll to the end first so every row is loaded). Stocks and options, including expirations and assignments. Cash movements are left out.</>,

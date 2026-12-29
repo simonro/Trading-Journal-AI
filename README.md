@@ -377,7 +377,7 @@ cd ..
 
 Then start the FastAPI backend on port 8010 from `backend/` with
 `python -m uvicorn main:app --reload --port 8010`, and the React frontend on port 3010 from
-`frontend/` with `PORT=3010 npm start` (on Windows: `set PORT=3010&& npm start`).
+`frontend/` with `HOST=localhost PORT=3010 npm start` (on Windows: `set HOST=localhost&& set PORT=3010&& npm start`).
 
 To run them on other ports, tell each side about the other: `REACT_APP_API_URL` for the frontend,
 and, only if the frontend is not on localhost, `FRONTEND_ORIGINS` (comma separated) for the
@@ -460,6 +460,11 @@ to see where its export lives in the broker's app.
   times are in; the journal remembers it per account.
 - A file that holds several broker accounts asks which one to import.
 - The Tradovate and Power E*TRADE exports have no commissions, so fees come in as $0.
+- For NinjaTrader, export the grid in the Control Center's **Executions** tab. It is read in the regional
+  format your PC writes (semicolons, decimal commas, dates like 24.12.2026). When no day in the file is
+  after the 12th, a comma-separated file with dates like 05/11/2026 is read month first, and any other
+  day first with a note to check it. The Trades report lists finished trades instead of fills and is
+  not needed.
 
 **Help make them solid:** if a beta importer misreads your file, or your broker's export looks
 different, [open an issue](https://github.com/simonro/Trading-Journal-AI/issues/new) with a sample

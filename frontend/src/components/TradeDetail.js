@@ -6,7 +6,7 @@ import { tradesApi, chartApi, edgeSyncApi } from '../api';
 import TradingChart from './TradingChart';
 import TradeExits from './exitlab/TradeExits';
 import TradeTimeline from './TradeTimeline';
-import { prepareEvents } from './edgeEvents';
+import { etParts, prepareEvents } from './edgeEvents';
 import { DemoLabel } from './exitlab/shared';
 import { PageHeader, KpiStrip, KpiCell, MoneyValue, PanelHead } from './ui';
 import { sideInfo, sideLabel } from '../sideLabel';
@@ -246,13 +246,15 @@ const SCENARIOS = [
   { label: 'End of day', offsetMin: null },
 ];
 
-function getPriceAt(bars, hhmm) {
-  if (!bars.length) return null;
+export function getPriceAt(bars, hhmm) {
+  // The Eastern offset comes from the date: the first bar's UTC hour cannot tell summer from winter.
+  const firstET = etParts(bars[0]?.t);
+  if (!firstET) return null;
   const firstD = new Date(bars[0].t);
   const firstUTCMin = firstD.getUTCHours() * 60 + firstD.getUTCMinutes();
-  const etOffset = firstUTCMin >= 780 ? -4 : -5;
+  const [firstH, firstM] = firstET.time.split(':').map(Number);
   const [h, m] = hhmm.split(':').map(Number);
-  const scenarioUTCMin = (h - etOffset) * 60 + m;
+  const scenarioUTCMin = h * 60 + m + firstUTCMin - (firstH * 60 + firstM);
   for (const bar of bars) {
     const d = new Date(bar.t);
     if (d.getUTCHours() * 60 + d.getUTCMinutes() >= scenarioUTCMin) return bar.c;
