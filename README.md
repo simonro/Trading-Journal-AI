@@ -377,7 +377,7 @@ cd ..
 
 Then start the FastAPI backend on port 8010 from `backend/` with
 `python -m uvicorn main:app --reload --port 8010`, and the React frontend on port 3010 from
-`frontend/` with `PORT=3010 npm start` (on Windows: `set PORT=3010&& npm start`).
+`frontend/` with `HOST=localhost PORT=3010 npm start` (on Windows: `set HOST=localhost&& set PORT=3010&& npm start`).
 
 To run them on other ports, tell each side about the other: `REACT_APP_API_URL` for the frontend,
 and, only if the frontend is not on localhost, `FRONTEND_ORIGINS` (comma separated) for the
