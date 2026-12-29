@@ -324,41 +324,42 @@ def account_usage(account_id: int, conn: sqlite3.Connection = Depends(get_connec
 def delete_account(account_id: int, conn: sqlite3.Connection = Depends(get_connection)):
     """Delete an account and everything recorded under it. The database is
     backed up first, so a delete can be undone by restoring that file."""
-    if not conn.execute("SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone():
-        raise HTTPException(status_code=404, detail="Account not found")
-    if conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] <= 1:
-        raise ValueError("This is the only account. Create another one before deleting it.")
+    with IMPORT_LOCK:
+        if not conn.execute("SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Account not found")
+        if conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] <= 1:
+            raise ValueError("This is the only account. Create another one before deleting it.")
 
-    db = Path(DB_PATH)
-    backup = db.with_name(f"{db.stem}.backup-{datetime.now():%Y%m%d-%H%M%S}-predelete-account{account_id}.db")
-    dst = sqlite3.connect(backup)
-    try:
-        conn.backup(dst)
-    finally:
-        dst.close()
+        db = Path(DB_PATH)
+        backup = db.with_name(f"{db.stem}.backup-{datetime.now():%Y%m%d-%H%M%S}-predelete-account{account_id}.db")
+        dst = sqlite3.connect(backup)
+        try:
+            conn.backup(dst)
+        finally:
+            dst.close()
 
-    try:
-        trades = conn.execute("DELETE FROM trades WHERE account_id=?", (account_id,)).rowcount
-        # Notes and tags are keyed by (trade_group, account_id): another account's
-        # trade with the same name keeps its own.
-        notes = conn.execute("DELETE FROM trade_analysis WHERE account_id=?", (account_id,)).rowcount
-        conn.execute("DELETE FROM trade_tags WHERE account_id=?", (account_id,))
-        conn.execute("UPDATE trade_analysis SET diary_entry_id = NULL WHERE diary_entry_id IN "
-                     "(SELECT id FROM diary_entries WHERE account_id=?)", (account_id,))
-        diary = conn.execute("DELETE FROM diary_entries WHERE account_id=?", (account_id,)).rowcount
-        conn.execute("DELETE FROM daily_summaries WHERE account_id=?", (account_id,))
-        # AI summaries cached for a set of accounts that included this one (see _summary_cache_key)
-        for sid, key in conn.execute("SELECT id, summary_date FROM daily_summaries "
-                                     "WHERE account_id IS NULL AND summary_date LIKE '%|accounts=%'").fetchall():
-            if str(account_id) in key.rsplit("|accounts=", 1)[1].split(","):
-                conn.execute("DELETE FROM daily_summaries WHERE id=?", (sid,))
-        conn.execute("DELETE FROM settings WHERE account_id=?", (account_id,))
-        edge_sync.forget_account(conn, account_id)
-        conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+        try:
+            trades = conn.execute("DELETE FROM trades WHERE account_id=?", (account_id,)).rowcount
+            # Notes and tags are keyed by (trade_group, account_id): another account's
+            # trade with the same name keeps its own.
+            notes = conn.execute("DELETE FROM trade_analysis WHERE account_id=?", (account_id,)).rowcount
+            conn.execute("DELETE FROM trade_tags WHERE account_id=?", (account_id,))
+            conn.execute("UPDATE trade_analysis SET diary_entry_id = NULL WHERE diary_entry_id IN "
+                         "(SELECT id FROM diary_entries WHERE account_id=?)", (account_id,))
+            diary = conn.execute("DELETE FROM diary_entries WHERE account_id=?", (account_id,)).rowcount
+            conn.execute("DELETE FROM daily_summaries WHERE account_id=?", (account_id,))
+            # AI summaries cached for a set of accounts that included this one (see _summary_cache_key)
+            for sid, key in conn.execute("SELECT id, summary_date FROM daily_summaries "
+                                         "WHERE account_id IS NULL AND summary_date LIKE '%|accounts=%'").fetchall():
+                if str(account_id) in key.rsplit("|accounts=", 1)[1].split(","):
+                    conn.execute("DELETE FROM daily_summaries WHERE id=?", (sid,))
+            conn.execute("DELETE FROM settings WHERE account_id=?", (account_id,))
+            edge_sync.forget_account(conn, account_id)
+            conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     return {"ok": True, "trades": trades, "trade_notes": notes, "diary_entries": diary,
             "backup": backup.name}
 
@@ -393,40 +394,41 @@ def override_setup(
     conn: sqlite3.Connection = Depends(get_connection),
 ):
     """Tag a trade with one of your playbook setups (or clear the tag)."""
-    row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail=f"Trade {trade_id} not found")
+    with IMPORT_LOCK:
+        row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Trade {trade_id} not found")
 
-    if body.setup is None:
+        if body.setup is None:
+            conn.execute(
+                "UPDATE trades SET setup=NULL, setup_notes=NULL, setup_source='manual' "
+                "WHERE id=?", (trade_id,))
+            conn.commit()
+            return {"id": trade_id, "setup": None, "setup_grade": row['setup_grade'],
+                    "setup_source": "manual", "message": "Setup tag cleared."}
+
+        if body.setup != 'NONE':
+            known = conn.execute(
+                "SELECT 1 FROM custom_setups WHERE name=? AND active=1", (body.setup,)
+            ).fetchone()
+            if not known:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'{body.setup}' is not in your playbook. "
+                           f"Add it first (POST /api/setups/custom or the + option in the UI).")
+
+        notes = {
+            "manual": True,
+            "note": body.note,
+            "notes": [f"Manually set to {body.setup}"],
+            "violations": [],
+        }
         conn.execute(
-            "UPDATE trades SET setup=NULL, setup_notes=NULL, setup_source='manual' "
-            "WHERE id=?", (trade_id,))
+            "UPDATE trades SET setup=?, setup_notes=?, setup_source='manual' WHERE id=?",
+            (body.setup, json.dumps(notes), trade_id))
         conn.commit()
-        return {"id": trade_id, "setup": None, "setup_grade": row['setup_grade'],
-                "setup_source": "manual", "message": "Setup tag cleared."}
-
-    if body.setup != 'NONE':
-        known = conn.execute(
-            "SELECT 1 FROM custom_setups WHERE name=? AND active=1", (body.setup,)
-        ).fetchone()
-        if not known:
-            raise HTTPException(
-                status_code=400,
-                detail=f"'{body.setup}' is not in your playbook. "
-                       f"Add it first (POST /api/setups/custom or the + option in the UI).")
-
-    notes = {
-        "manual": True,
-        "note": body.note,
-        "notes": [f"Manually set to {body.setup}"],
-        "violations": [],
-    }
-    conn.execute(
-        "UPDATE trades SET setup=?, setup_notes=?, setup_source='manual' WHERE id=?",
-        (body.setup, json.dumps(notes), trade_id))
-    conn.commit()
-    return {"id": trade_id, "setup": body.setup, "setup_grade": row['setup_grade'],
-            "setup_source": "manual", "message": f"Setup set to {body.setup}."}
+        return {"id": trade_id, "setup": body.setup, "setup_grade": row['setup_grade'],
+                "setup_source": "manual", "message": f"Setup set to {body.setup}."}
 
 
 
@@ -835,29 +837,30 @@ def create_trade(data: TradeCreate, conn: sqlite3.Connection = Depends(get_conne
 
 @app.put("/api/trades/{trade_id}")
 def update_trade(trade_id: int, data: dict, conn: sqlite3.Connection = Depends(get_connection)):
-    row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Trade not found")
+    with IMPORT_LOCK:
+        row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Trade not found")
 
-    trade = row_to_dict(row)
-    # Only update allowed fields
-    allowed = {'ticker', 'side', 'gross_pnl', 'net_pnl', 'commissions', 'date',
-               'instrument_type', 'option_expiry', 'option_strike', 'option_type'}
-    updates = {k: v for k, v in data.items() if k in allowed}
+        trade = row_to_dict(row)
+        # Only update allowed fields
+        allowed = {'ticker', 'side', 'gross_pnl', 'net_pnl', 'commissions', 'date',
+                   'instrument_type', 'option_expiry', 'option_strike', 'option_type'}
+        updates = {k: v for k, v in data.items() if k in allowed}
 
-    if trade.get('source') in ('imported', 'demo'):
-        updates['source'] = 'edited'
+        if trade.get('source') in ('imported', 'demo'):
+            updates['source'] = 'edited'
 
-    if updates:
-        set_clause = ', '.join(f"{k}=?" for k in updates)
-        conn.execute(
-            f"UPDATE trades SET {set_clause} WHERE id=?",
-            list(updates.values()) + [trade_id]
-        )
-        conn.commit()
+        if updates:
+            set_clause = ', '.join(f"{k}=?" for k in updates)
+            conn.execute(
+                f"UPDATE trades SET {set_clause} WHERE id=?",
+                list(updates.values()) + [trade_id]
+            )
+            conn.commit()
 
-    row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
-    return row_to_dict(row)
+        row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
+        return row_to_dict(row)
 
 
 def _recalculate_and_save(trade: dict, execs: list, conn, trade_id: int):
@@ -965,18 +968,19 @@ def delete_execution(trade_id: int, exec_idx: int, conn: sqlite3.Connection = De
 
 @app.delete("/api/trades/{trade_id}")
 def delete_trade(trade_id: int, conn: sqlite3.Connection = Depends(get_connection)):
-    row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Trade not found")
+    with IMPORT_LOCK:
+        row = conn.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Trade not found")
 
-    trade = row_to_dict(row)
-    key = (trade['trade_group'], trade['account_id'])
+        trade = row_to_dict(row)
+        key = (trade['trade_group'], trade['account_id'])
 
-    edge_sync.forget_trade(conn, trade['account_id'], trade['trade_group'])
-    conn.execute("DELETE FROM trade_tags WHERE trade_group=? AND account_id=?", key)
-    conn.execute("DELETE FROM trade_analysis WHERE trade_group=? AND account_id=?", key)
-    conn.execute("DELETE FROM trades WHERE id=?", (trade_id,))
-    conn.commit()
+        edge_sync.forget_trade(conn, trade['account_id'], trade['trade_group'])
+        conn.execute("DELETE FROM trade_tags WHERE trade_group=? AND account_id=?", key)
+        conn.execute("DELETE FROM trade_analysis WHERE trade_group=? AND account_id=?", key)
+        conn.execute("DELETE FROM trades WHERE id=?", (trade_id,))
+        conn.commit()
 
     return {"deleted": True, "id": trade_id}
 
@@ -1128,47 +1132,47 @@ class AnalysisUpdate(BaseModel):
 @app.patch("/api/trades/{trade_group:path}/analysis")
 def update_trade_analysis(trade_group: str, data: AnalysisUpdate, account_id: int | None = Query(None),
                           conn: sqlite3.Connection = Depends(get_connection)):
-    trade = _trade_for_group(conn, trade_group, account_id)
-    if not trade:
-        raise HTTPException(status_code=404, detail="Trade not found")
-    key = (trade["trade_group"], trade["account_id"])
+    with IMPORT_LOCK:
+        trade = _trade_for_group(conn, trade_group, account_id)
+        if not trade:
+            raise HTTPException(status_code=404, detail="Trade not found")
+        key = (trade["trade_group"], trade["account_id"])
 
-    updates = data.model_dump(exclude_unset=True)
+        updates = data.model_dump(exclude_unset=True)
 
-    existing = conn.execute("SELECT id, stop_loss, r_multiple FROM trade_analysis "
-                            "WHERE trade_group=? AND account_id=?", key).fetchone()
+        # A stop typed in Trade View sets realized R. A save that leaves the stop as it was keeps
+        # an R the AI analysis or Edge Trader wrote; clearing the stop clears an R it had set.
+        if 'stop_loss' in updates:
+            existing = conn.execute("SELECT stop_loss, r_multiple FROM trade_analysis "
+                                    "WHERE trade_group=? AND account_id=?", key).fetchone()
+            full = row_to_dict(conn.execute("SELECT * FROM trades WHERE trade_group=? AND account_id=?",
+                                            key).fetchone())
+            old_stop = existing['stop_loss'] if existing else None
+            old_r = existing['r_multiple'] if existing else None
+            new_stop = updates['stop_loss']
+            if new_stop != old_stop or old_r is None:
+                new_r = realized_r(full, new_stop)
+                if new_r is not None:
+                    updates['r_multiple'] = new_r
+                elif new_stop is None and old_r is not None and old_r == realized_r(full, old_stop):
+                    updates['r_multiple'] = None
 
-    # A stop typed in Trade View sets realized R. A save that leaves the stop as it was keeps
-    # an R the AI analysis or Edge Trader wrote; clearing the stop clears an R it had set.
-    if 'stop_loss' in updates:
-        full = row_to_dict(conn.execute("SELECT * FROM trades WHERE trade_group=? AND account_id=?",
-                                        key).fetchone())
-        old_stop = existing['stop_loss'] if existing else None
-        old_r = existing['r_multiple'] if existing else None
-        new_stop = updates['stop_loss']
-        if new_stop != old_stop or old_r is None:
-            new_r = realized_r(full, new_stop)
-            if new_r is not None:
-                updates['r_multiple'] = new_r
-            elif new_stop is None and old_r is not None and old_r == realized_r(full, old_stop):
-                updates['r_multiple'] = None
-
-    if not existing:
         conn.execute(
-            "INSERT INTO trade_analysis (trade_group, account_id, ticker, date) VALUES (?,?,?,?)",
+            "INSERT INTO trade_analysis (trade_group, account_id, ticker, date) VALUES (?,?,?,?) "
+            "ON CONFLICT(trade_group, account_id) DO NOTHING",
             key + (trade["ticker"], trade["date"])
         )
 
-    if updates:
-        set_clause = ", ".join(f"{k}=?" for k in updates)
-        conn.execute(
-            f"UPDATE trade_analysis SET {set_clause} WHERE trade_group=? AND account_id=?",
-            list(updates.values()) + list(key)
-        )
+        if updates:
+            set_clause = ", ".join(f"{k}=?" for k in updates)
+            conn.execute(
+                f"UPDATE trade_analysis SET {set_clause} WHERE trade_group=? AND account_id=?",
+                list(updates.values()) + list(key)
+            )
 
-    conn.commit()
-    row = conn.execute("SELECT * FROM trade_analysis WHERE trade_group=? AND account_id=?", key).fetchone()
-    return row_to_dict(row) if row else {}
+        conn.commit()
+        row = conn.execute("SELECT * FROM trade_analysis WHERE trade_group=? AND account_id=?", key).fetchone()
+        return row_to_dict(row) if row else {}
 
 
 class TagCreate(BaseModel):
@@ -1179,16 +1183,17 @@ class TagCreate(BaseModel):
 @app.post("/api/trades/{trade_group:path}/tags", status_code=201)
 def add_trade_tag(trade_group: str, data: TagCreate, account_id: int | None = Query(None),
                   conn: sqlite3.Connection = Depends(get_connection)):
-    trade = _trade_for_group(conn, trade_group, account_id)
-    if not trade:
-        raise HTTPException(status_code=404, detail="Trade not found")
-    cursor = conn.execute(
-        "INSERT INTO trade_tags (trade_group, account_id, tag_type, tag_value, source) VALUES (?,?,?,?,'manual')",
-        (trade["trade_group"], trade["account_id"], data.tag_type, data.tag_value)
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM trade_tags WHERE id=?", (cursor.lastrowid,)).fetchone()
-    return row_to_dict(row)
+    with IMPORT_LOCK:
+        trade = _trade_for_group(conn, trade_group, account_id)
+        if not trade:
+            raise HTTPException(status_code=404, detail="Trade not found")
+        cursor = conn.execute(
+            "INSERT INTO trade_tags (trade_group, account_id, tag_type, tag_value, source) VALUES (?,?,?,?,'manual')",
+            (trade["trade_group"], trade["account_id"], data.tag_type, data.tag_value)
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM trade_tags WHERE id=?", (cursor.lastrowid,)).fetchone()
+        return row_to_dict(row)
 
 
 @app.get("/api/analysis-options")
@@ -1209,12 +1214,13 @@ def get_analysis_options(conn: sqlite3.Connection = Depends(get_connection)):
 
 @app.delete("/api/trade-tags/{tag_id}")
 def delete_trade_tag(tag_id: int, conn: sqlite3.Connection = Depends(get_connection)):
-    row = conn.execute("SELECT id FROM trade_tags WHERE id=?", (tag_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Tag not found")
-    conn.execute("DELETE FROM trade_tags WHERE id=?", (tag_id,))
-    conn.commit()
-    return {"deleted": True, "id": tag_id}
+    with IMPORT_LOCK:
+        row = conn.execute("SELECT id FROM trade_tags WHERE id=?", (tag_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Tag not found")
+        conn.execute("DELETE FROM trade_tags WHERE id=?", (tag_id,))
+        conn.commit()
+        return {"deleted": True, "id": tag_id}
 
 
 # ── KPIs ───────────────────────────────────────────────────────────────────────
@@ -1506,18 +1512,29 @@ async def upload_diary(
             analysis = analyze_diary_text(text_content, date, trades_context)
         else:
             analysis = analyze_diary_entry(str(save_path.absolute()), date, trades_context)
-        analysis = apply_aliases(conn, analysis)
-        # Persist analysis
-        conn.execute(
-            "UPDATE diary_entries SET ai_analysis=? WHERE id=?",
-            (json.dumps(analysis), diary_entry_id)
-        )
-        conn.commit()
-        save_analysis_to_db(conn, diary_entry_id, analysis)
+        # Persist in a worker thread under IMPORT_LOCK so waiting on a sync/import never stalls
+        # the event loop and analysis writes stay serialized with regroups/deletes.
+        def persist_analysis():
+            with IMPORT_LOCK:
+                try:
+                    aliased = apply_aliases(conn, analysis)
+                    conn.execute(
+                        "UPDATE diary_entries SET ai_analysis=? WHERE id=?",
+                        (json.dumps(aliased), diary_entry_id)
+                    )
+                    save_analysis_to_db(conn, diary_entry_id, aliased)
+                    conn.commit()
+                    return aliased
+                except Exception:
+                    conn.rollback()
+                    raise
+        analysis = await run_in_threadpool(persist_analysis)
     except Exception as e:
         analysis_error = str(e)
 
     diary_row = conn.execute("SELECT * FROM diary_entries WHERE id=?", (diary_entry_id,)).fetchone()
+    if not diary_row:
+        raise HTTPException(status_code=404, detail="Diary entry was deleted")
     result = row_to_dict(diary_row)
 
     if analysis_error:

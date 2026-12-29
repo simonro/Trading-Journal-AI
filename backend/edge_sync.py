@@ -1176,11 +1176,11 @@ def run_feedback(targets) -> int:
                                          "AND account_id=?", (group, account_id)).fetchone()
                     if not trade or trade["executions"] != c["_executions"]:
                         continue      # regrouped while the AI was thinking: this name is another trade now
-                    if not conn.execute("SELECT 1 FROM trade_analysis WHERE trade_group=? AND account_id=?",
-                                        (group, account_id)).fetchone():
-                        conn.execute("INSERT INTO trade_analysis (trade_group, account_id, ticker, date, "
-                                     "match_confidence) VALUES (?,?,?,?,'manual')",
-                                     (group, account_id, trade["ticker"], trade["date"]))
+                    conn.execute(
+                        "INSERT INTO trade_analysis (trade_group, account_id, ticker, date, match_confidence) "
+                        "VALUES (?,?,?,?,'manual') ON CONFLICT(trade_group, account_id) DO NOTHING",
+                        (group, account_id, trade["ticker"], trade["date"]),
+                    )
                     if isinstance(ans.get("ai_feedback"), str) and ans["ai_feedback"].strip():
                         conn.execute("UPDATE trade_analysis SET ai_feedback=? WHERE trade_group=? AND account_id=?",
                                      (ans["ai_feedback"].strip()[:4000], group, account_id))
