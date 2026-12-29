@@ -54,6 +54,19 @@ export const tradesApi = {
   deleteExecution: (id, idx) => api.delete(`/api/trades/${id}/executions/${idx}`),
 };
 
+// Bulk tagging: a CSV of trades to label in a spreadsheet, then preview and apply (backend/tag_sheet.py).
+const sheetForm = (file, token) => {
+  const form = new FormData();
+  form.append('file', file);
+  if (token) form.append('token', token);
+  return form;
+};
+export const tagSheetApi = {
+  download: (params) => api.get('/api/tag-sheet', { params, responseType: 'blob' }),
+  preview: (file) => api.post('/api/tag-sheet/preview', sheetForm(file)),
+  apply: (file, token) => api.post('/api/tag-sheet/apply', sheetForm(file, token)),
+};
+
 export const importApi = {
   importCsv: (formData) => api.post('/api/import-csv', formData, {
     headers: { 'Content-Type': 'multipart/form-data' }

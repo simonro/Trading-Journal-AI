@@ -246,7 +246,8 @@ Trade reconstruction, P&L, commissions, statistics, and other core trading calcu
   the month beside your recent trades and open positions, and a tabbed breakdown by time of day,
   day of week and strategy
 - **Exit Lab**: replays your stock trades on minute prices to compare alternative exits in R and dollars, per trade and across all trades
-- **Trade View**: every trade with executions, playbook setup tags, MFE/MAE and exit efficiency, its AI analysis and an intraday chart with your fills on it. The gear on each row moves a trade to another account (its notes and tags go with it) or deletes it
+- **Trade View**: every trade with executions, playbook setup tags, MFE/MAE and exit efficiency, its AI analysis and an intraday chart with your fills on it. The gear on each row moves a trade to another account (its notes and tags go with it) or deletes it.
+  **Tag in bulk** labels many trades at once from a spreadsheet (see [Tag trades in bulk](#tag-trades-in-bulk))
 - **Accounts**: tick several accounts in the header menu to see them together, or delete an account (the database is backed up first)
 - **Reports**: breakdowns by day of week, time of day, hold time, setup, grade, symbol, side, emotion,
   plus a Sources & Tags tab that scores where your ideas come from. One switch flips the whole page
@@ -376,7 +377,7 @@ cd ..
 
 Then start the FastAPI backend on port 8010 from `backend/` with
 `python -m uvicorn main:app --reload --port 8010`, and the React frontend on port 3010 from
-`frontend/` with `PORT=3010 npm start` (on Windows: `set PORT=3010&& npm start`).
+`frontend/` with `HOST=localhost PORT=3010 npm start` (on Windows: `set HOST=localhost&& set PORT=3010&& npm start`).
 
 To run them on other ports, tell each side about the other: `REACT_APP_API_URL` for the frontend,
 and, only if the frontend is not on localhost, `FRONTEND_ORIGINS` (comma separated) for the
@@ -459,12 +460,35 @@ to see where its export lives in the broker's app.
   times are in; the journal remembers it per account.
 - A file that holds several broker accounts asks which one to import.
 - The Tradovate and Power E*TRADE exports have no commissions, so fees come in as $0.
+- For NinjaTrader, export the grid in the Control Center's **Executions** tab. It is read in the regional
+  format your PC writes (semicolons, decimal commas, dates like 24.12.2026). When no day in the file is
+  after the 12th, a comma-separated file with dates like 05/11/2026 is read month first, and any other
+  day first with a note to check it. The Trades report lists finished trades instead of fills and is
+  not needed.
 
 **Help make them solid:** if a beta importer misreads your file, or your broker's export looks
 different, [open an issue](https://github.com/simonro/Trading-Journal-AI/issues/new) with a sample
 export that has the account numbers and personal details removed (a few days of fills is enough).
 The column readers for Tradovate, NinjaTrader, TopstepX and Webull are based on LuxAlgo's MIT-licensed
 trade-journal importers; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Tag trades in bulk
+
+For labeling a backlog of imported trades, or bringing over tags you already keep in a spreadsheet:
+
+1. In **Trade View**, set the filters you want and click **Tag in bulk**, then **Download**. You get a
+   CSV with one row per trade.
+2. Open it in Google Sheets or Excel and fill in any of `setup`, `strategy`, `source`, `setup_tags`,
+   `execution_tags`, `mistake_tags`, `emotion_tags` and `outcome_tags`. Separate two tags with a
+   semicolon. Leave the other columns as they are: `trade_id`, `ticker` and `date` are required, and
+   they are how the journal finds each trade again. Save it as CSV.
+3. Upload it in the same dialog. A preview lists every change, the names that are new to your
+   journal and any row it cannot match. Nothing is saved until you click **Update**.
+
+A blank cell changes nothing, and tags are only added, never removed. A different setup, strategy or
+source replaces the one on the trade, and the preview shows both. Setups are for stock trades; use
+`strategy` for options and futures. Fills and P&L are never touched. Before each update the database is
+copied to `tag-backups` next to it (the last 10 are kept).
 
 ## Importing from a broker that is not listed
 

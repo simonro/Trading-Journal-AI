@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { Search, ChevronUp, ChevronDown } from 'lucide-react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Search, ChevronUp, ChevronDown, Tags } from 'lucide-react';
 import { tradesApi, accountsApi } from '../api';
 import TradeRow from './TradeRow';
+import TagSheet from './TagSheet';
 import { PageHeader, KpiStrip, KpiCell, MoneyValue } from './ui';
 
 const PAGE_SIZE = 25;
@@ -54,6 +55,18 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
   const [dateFrom, setDateFrom] = useState(initialDateFrom);
   const [dateTo, setDateTo] = useState(initialDateTo);
 
+  // What the list shows, and what Tag in bulk downloads.
+  const filters = useMemo(() => ({
+    ...(accountId != null && { account_id: accountId }),
+    ...(ticker && { ticker }),
+    ...(instrType && { instrument_type: instrType }),
+    ...(dateFrom && { date_from: dateFrom }),
+    ...(dateTo && { date_to: dateTo }),
+  }), [accountId, ticker, instrType, dateFrom, dateTo]);
+  const [tagging, setTagging] = useState(false);
+  // The setup cells keep their own copy of a trade's setup, so applied tags need fresh rows.
+  const [rowsVersion, setRowsVersion] = useState(0);
+
   // A slow reply from an earlier filter must not overwrite the newest one.
   const loadRun = useRef(0);
   // quiet: refresh in place after a move or delete, without skeleton rows (keeps scroll and focus).
@@ -62,13 +75,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
     if (!quiet) setLoading(true);
     setError(null);
     try {
-      const params = {};
-      if (accountId != null) params.account_id = accountId;
-      if (ticker) params.ticker = ticker;
-      if (instrType) params.instrument_type = instrType;
-      if (dateFrom) params.date_from = dateFrom;
-      if (dateTo) params.date_to = dateTo;
-      const res = await tradesApi.list(params);
+      const res = await tradesApi.list(filters);
       if (run !== loadRun.current) return;
       setTrades(res.data);
     } catch (e) {
@@ -77,7 +84,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
     } finally {
       if (run === loadRun.current) setLoading(false);
     }
-  }, [accountId, ticker, instrType, dateFrom, dateTo]);
+  }, [filters]);
 
   useEffect(() => { load(); setPage(1); }, [load]);
 
@@ -126,6 +133,11 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
     if (what === 'deleted') tableRef.current?.focus();
   }, [load]);
 
+  const afterTagging = async () => {
+    await Promise.all([load({ quiet: true }), reloadCustomSetups()]);
+    setRowsVersion(v => v + 1);
+  };
+
   const firstShown = sorted.length ? (page - 1) * PAGE_SIZE + 1 : 0;
   const lastShown = Math.min(page * PAGE_SIZE, sorted.length);
 
@@ -147,6 +159,11 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
       <PageHeader
         title="Trade View"
         subtitle="Click a row to open the trade. The Setup column is editable in place."
+        actions={(
+          <button type="button" className="btn btn-secondary" onClick={() => setTagging(true)}>
+            <Tags size={16} aria-hidden="true" /> Tag in bulk
+          </button>
+        )}
       />
 
       <KpiStrip label="Filtered trade summary">
@@ -240,7 +257,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
               ) : (
                 paginated.map(trade => (
                   <TradeRow
-                    key={trade.id}
+                    key={`${trade.id}-${rowsVersion}`}
                     trade={trade}
                     openTime={getOpenTime(trade)}
                     onOpenDetail={(t) => onOpenDetail(t, paginated)}
@@ -275,6 +292,10 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
           )}
         </div>
       </section>
+
+      {tagging && (
+        <TagSheet filters={filters} count={loading ? null : trades.length} onApplied={afterTagging} onClose={() => setTagging(false)} />
+      )}
     </div>
   );
 }
