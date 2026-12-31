@@ -12,7 +12,11 @@ jest.mock('lightweight-charts', () => {
     get: (_t, k) => (k === 'width' ? () => 600 : k === 'timeToCoordinate' ? () => null : k === Symbol.toPrimitive ? () => 0 : stub()),
     apply: () => stub(),
   });
-  return { createChart: () => stub(), ColorType: {}, CrosshairMode: {}, LineStyle: {}, LineType: {} };
+  return {
+    createChart: () => stub(), createSeriesMarkers: () => stub(),
+    CandlestickSeries: {}, HistogramSeries: {}, LineSeries: {},
+    ColorType: {}, CrosshairMode: {}, LineStyle: {}, LineType: {},
+  };
 });
 
 beforeEach(() => {

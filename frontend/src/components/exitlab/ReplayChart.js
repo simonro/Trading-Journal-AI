@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { createChart, LineStyle } from 'lightweight-charts';
+import { createChart, createSeriesMarkers, CandlestickSeries, LineSeries, LineStyle } from 'lightweight-charts';
 import { clockTime, number } from './shared';
 const tradePrice = price => `$${number(price)}`;
 export function customExitMarkers(replay) {
@@ -23,7 +23,7 @@ export default function ReplayChart({ replay }) {
     const trade = replay.trade;
     const chartBars = replay.bars.filter(b => time(b.ts) >= time(trade.entered_at) - 15 * 60);
     const chart = createChart(root, {
-      width: root.clientWidth, height: 260,
+      width: root.clientWidth, height: 260, hoveredSeriesOnTop: false,
       layout: { background: { color: token('--surface-inset') }, textColor: ink, fontFamily: css.getPropertyValue('--font-mono').trim(), fontSize: 11 },
       grid: { vertLines: { color: token('--divider-soft') }, horzLines: { color: token('--divider-soft') } },
       crosshair: {
@@ -35,8 +35,8 @@ export default function ReplayChart({ replay }) {
       localization: { timeFormatter: t => `${clockTime(t * 1000)} New York` },
     });
     const levels = trade.stop == null ? [trade.entry] : [trade.entry, trade.stop, ...[1, 2].map(r => trade.entry + trade.direction * Math.abs(trade.entry - trade.stop) * r)];
-    const candles = chart.addCandlestickSeries({ upColor: green, downColor: red, wickUpColor: green, wickDownColor: red, borderVisible: false, priceLineVisible: false, lastValueVisible: false,
-      autoscaleInfoProvider: base => { const info = base(); return info ? { ...info, priceRange: { minValue: Math.min(info.priceRange.minValue, ...levels), maxValue: Math.max(info.priceRange.maxValue, ...levels) } } : null; } });
+    const candles = chart.addSeries(CandlestickSeries, { upColor: green, downColor: red, wickUpColor: green, wickDownColor: red, borderVisible: false, priceLineVisible: false, lastValueVisible: false,
+      autoscaleInfoProvider: base => { const info = base(); return info?.priceRange ? { ...info, priceRange: { minValue: Math.min(info.priceRange.minValue, ...levels), maxValue: Math.max(info.priceRange.maxValue, ...levels) } } : null; } });
     candles.setData(chartBars.map(b => ({ time: time(b.ts), open: b.open, high: b.high, low: b.low, close: b.close })));
     const line = (price, title, color) => candles.createPriceLine({ price, color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title });
     line(trade.entry, 'Entry', ink);
@@ -48,10 +48,10 @@ export default function ReplayChart({ replay }) {
     const marker = (fills, label, color, shape, labelPosition) => {
       // One point series per fill preserves multiple tranche prices in the same minute.
       fills.forEach(f => {
-        const series = chart.addLineSeries({ color, lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: 4, lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: true });
+        const series = chart.addSeries(LineSeries, { color, lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: 4, lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: true });
         const ts = Math.min(Math.floor(time(f.ts) / 60) * 60, last);
         series.setData([{ time: ts, value: f.price }]);
-        series.setMarkers([{ time: ts, position: labelPosition || 'inBar', color, shape, text: labelPosition ? label : '', size: 1 }]);
+        createSeriesMarkers(series, [{ time: ts, position: labelPosition || 'inBar', color, shape, text: labelPosition ? label : '', size: 1 }]);
       });
     };
     const opening = replay.scaled_entry?.fills || [{ ts: trade.entered_at, price: trade.entry }];

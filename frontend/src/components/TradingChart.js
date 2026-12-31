@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
-import { createChart, ColorType, CrosshairMode, LineStyle, LineType } from 'lightweight-charts';
+import {
+  createChart, createSeriesMarkers, CandlestickSeries, HistogramSeries, LineSeries,
+  ColorType, CrosshairMode, LineStyle, LineType,
+} from 'lightweight-charts';
 import { MessageSquareText } from 'lucide-react';
 import { chartApi } from '../api';
 import { levelSteps, etWallSec, etParts, eventGroup } from './edgeEvents';
@@ -170,11 +173,11 @@ function applyLayers(layers, visible) {
   if (layers.target) layers.target.applyOptions({ lineVisible: visible.target, axisLabelVisible: visible.target, title: visible.target ? 'Target' : '' });
   if (layers.stopPath) layers.stopPath.applyOptions({ visible: visible.stopPath });
   if (layers.targetPath) layers.targetPath.applyOptions({ visible: visible.targetPath });
-  if (layers.candles) {
+  if (layers.fills) {
     const shown = layers.markers
       .filter(m => (m.isBuy ? visible.buy : visible.sell))
       .map(({ isBuy, ...m }) => m);
-    layers.candles.setMarkers(shown);
+    layers.fills.setMarkers(shown);
   }
 }
 
@@ -205,7 +208,7 @@ export default function TradingChart({
   const visibleRef = useRef(DEFAULT_VISIBLE);
   // Handles to everything a legend toggle controls, so toggling never rebuilds
   // the chart (and never loses the current zoom).
-  const layersRef = useRef({ candles: null, vwap: [], markers: [], sl: null, target: null, stopPath: null, targetPath: null });
+  const layersRef = useRef({ fills: null, vwap: [], markers: [], sl: null, target: null, stopPath: null, targetPath: null });
   // Edge Trader overlays: which ones this trade has, and the note pins placed over
   // the chart (HTML, so each note can be hovered and focused).
   const [overlay, setOverlay] = useState(NO_OVERLAY);
@@ -281,7 +284,7 @@ export default function TradingChart({
 
     const barTs = isWide ? toDayTs : toTs;
     const T = chartTheme();
-    layersRef.current = { candles: null, vwap: [], markers: [], sl: null, target: null, stopPath: null, targetPath: null };
+    layersRef.current = { fills: null, vwap: [], markers: [], sl: null, target: null, stopPath: null, targetPath: null };
 
     const chart = createChart(containerRef.current, {
       layout: {
@@ -307,13 +310,15 @@ export default function TradingChart({
         timeVisible: !isWide,
         secondsVisible: false,
       },
+      // v5 lifts the hovered series by default, which draws candles over VWAP and the stop history.
+      hoveredSeriesOnTop: false,
       width: containerRef.current.clientWidth,
       height,
     });
     chartRef.current = chart;
 
     // ── Candlestick series ────────────────────────────────────────────────
-    const candleSeries = chart.addCandlestickSeries({
+    const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: T.up,
       downColor: T.down,
       borderUpColor: T.up,
@@ -327,7 +332,7 @@ export default function TradingChart({
       open: b.o, high: b.h, low: b.l, close: b.c,
     }));
     candleSeries.setData(candleData);
-    layersRef.current.candles = candleSeries;
+    layersRef.current.fills = createSeriesMarkers(candleSeries);
 
     // ── VWAP line ─────────────────────────────────────────────────────────
     // Alpaca's per-bar `vw` is just that bar's own volume-weighted price, which
@@ -364,7 +369,7 @@ export default function TradingChart({
       const withPoints = sessions.filter(sess => sess.points.length);
       layersRef.current.vwap = withPoints.map((sess, i) => {
         const isLast = i === withPoints.length - 1;
-        const line = chart.addLineSeries({
+        const line = chart.addSeries(LineSeries, {
           color: T.vwap,
           lineWidth: 2,
           lineStyle: LineStyle.Solid,
@@ -379,7 +384,7 @@ export default function TradingChart({
     }
 
     // ── Volume histogram ──────────────────────────────────────────────────
-    const volSeries = chart.addHistogramSeries({
+    const volSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: 'vol',
     });
@@ -474,7 +479,7 @@ export default function TradingChart({
         const addLevel = (which, color, style) => {
           const data = levelSeriesData(levelSteps(events, which, endSec), times);
           if (!data.some(d => d.value != null)) return null;
-          const line = chart.addLineSeries({
+          const line = chart.addSeries(LineSeries, {
             color, lineWidth: 2, lineStyle: style, lineType: LineType.WithSteps,
             priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
           });

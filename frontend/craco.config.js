@@ -1,4 +1,15 @@
 module.exports = {
+  jest: {
+    // lightweight-charts 5 and its canvas helper ship only ES modules, which CRA's Jest does not
+    // transform inside node_modules. A function, because craco appends to arrays given as an object.
+    configure: (jestConfig) => {
+      jestConfig.transformIgnorePatterns = [
+        '[/\\\\]node_modules[/\\\\](?!(lightweight-charts|fancy-canvas)[/\\\\]).+\\.(js|jsx|mjs|cjs|ts|tsx)$',
+        '^.+\\.module\\.(css|sass|scss)$',
+      ];
+      return jestConfig;
+    },
+  },
   webpack: {
     configure: (webpackConfig) => {
       const findAndPatch = (rules) => {
