@@ -3,7 +3,7 @@ uvicorn[standard]==0.58.0
 python-multipart==0.0.37
 aiofiles==25.1.0
 httpx==0.29.0
-anthropic>=1.15.0
+anthropic>=2.25.0
 python-dotenv==1.2.4
 tzdata
 
